@@ -1,5 +1,5 @@
 # Go 编译产物
-./agentflow
+agentflow
 *.exe
 *.test
 *.out
@@ -9,10 +9,11 @@
 .vscode/
 
 # 临时实验目录
-/tmp/
+tmp/
 
 # 日志
 *.log
 
 # 环境变量
 .env
+.git/
