@@ -5,10 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"example.com/agentflow/internal/policy"
 )
 
-// 实现prepare命令，管理宿主目录的容器挂载及读写权限
-func PrepareWorkspace(configPath, workspace, mode, network string) error {
+// Prepare 实现prepare命令，管理宿主目录的容器挂载及policy
+func Prepare(configPath, workspace string, cfg policy.Config) error {
+	mode := cfg.WorkspaceMode
+	network := cfg.Network
+
 	if mode != "ro" && mode != "rw" {
 		return fmt.Errorf("工作区模式必须是 ro 或 rw")
 	}
@@ -54,6 +59,15 @@ func PrepareWorkspace(configPath, workspace, mode, network string) error {
 
 	// 添加网络配置
 	if err := applyNetwork(config, network); err != nil {
+		return err
+	}
+
+	linux, ok := config["linux"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("缺少 linux 配置")
+	}
+	// 添加资源限制
+	if err := applyResources(linux, cfg.Resources); err != nil {
 		return err
 	}
 

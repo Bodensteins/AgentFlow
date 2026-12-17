@@ -1,4 +1,9 @@
 {
-  "workspace_mode": "ro",
-  "network": "isolated"
+    "workspace_mode": "ro",
+    "network": "isolated",
+    "resources": {
+        "cpu_millis": 200,
+        "memory_mb": 128,
+        "pids_limit": 32
+    }
 }

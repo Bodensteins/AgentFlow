@@ -8,8 +8,15 @@ import (
 )
 
 type Config struct {
-	WorkspaceMode string `json:"workspace_mode"`
-	Network       string `json:"network"`
+	WorkspaceMode string    `json:"workspace_mode"`
+	Network       string    `json:"network"`
+	Resources     Resources `json:"resources"`
+}
+
+type Resources struct {
+	CPUMillis int64 `json:"cpu_millis"`
+	MemoryMB  int64 `json:"memory_mb"`
+	PidsLimit int64 `json:"pids_limit"`
 }
 
 // 读取policy.json

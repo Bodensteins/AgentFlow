@@ -42,12 +42,7 @@ func main() {
 			os.Exit(2)
 		}
 
-		if err := oci.PrepareWorkspace(
-			os.Args[2],
-			os.Args[3],
-			cfg.WorkspaceMode,
-			cfg.Network,
-		); err != nil {
+		if err := oci.Prepare(os.Args[2], os.Args[3], cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "生成配置失败", err)
 			os.Exit(1)
 		}
