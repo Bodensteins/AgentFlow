@@ -10,6 +10,7 @@ agentflow
 
 # 临时实验目录
 tmp/
+script/
 
 # 日志
 *.log

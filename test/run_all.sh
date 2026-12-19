@@ -8,12 +8,11 @@ go build -o agentflow .
 python3 test/cli_test.py
 python3 test/runtime_test.py
 
-# 保留各版本中已有的集成用例，避免维护两份相同的测试。
 for suite in \
-    script/v0.2/resources_test.sh \
-    script/v0.3/security_test.sh \
-    script/v0.3/sccomp_test.sh \
-    script/v0.3/paths_test.sh
+    test/resources_test.sh \
+    test/security_test.sh \
+    test/seccomp_test.sh \
+    test/paths_test.sh
 do
     echo "=== $suite ==="
     bash "$suite"

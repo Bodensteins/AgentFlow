@@ -1,5 +1,62 @@
 # ChangeLog
 
+## v0.3.0 - Security Policy
+
+### 新增功能
+
+#### 进程权限管理
+
+- 清空Linux Capabilities的Bounding、Effective、Permitted、Inheritable和Ambient集合。
+- 启用NoNewPrivileges。
+- 启用只读根文件系统。
+- 支持独立挂载的可读写Workspace。
+
+#### 系统调用过滤
+
+- 集成Seccomp Filter机制。
+- 支持通过Policy配置禁止的系统调用。
+- 支持SCMP_ACT_ERRNO错误返回策略。
+- 内置默认系统调用限制。
+- 支持默认规则与用户规则合并及去重。
+
+#### 文件系统权限管理
+
+- 支持MaskedPaths文件内容遮蔽。
+- 支持MaskedPaths目录内容遮蔽。
+- 支持ReadonlyPaths路径只读配置。
+- 支持在可读写Workspace中配置局部只读目录。
+- 保留OCI模板中已有的路径保护规则。
+
+#### 安全策略管理
+
+- 引入基础安全策略、默认安全策略和用户追加策略。
+- 新增DefaultSecurity默认策略生成函数。
+- 新增Effective安全策略合并方法。
+- 分离策略定义与OCI配置生成逻辑。
+
+### 工程重构
+
+- 将OCI配置生成主流程独立至prepare.go。
+- 将Workspace挂载逻辑独立至workspace.go。
+- 统一OCI安全配置入口。
+- 新增exitcode包，集中管理CLI退出码。
+- 独立任务退出码判断逻辑。
+- 优化CLI帮助信息和非法参数处理。
+- 独立容器清理函数。
+- 增加cleanup_error结构化错误信息。
+
+### 自动化测试
+
+- 新增Capabilities及NoNewPrivileges验证。
+- 新增Rootfs只读与Workspace权限验证。
+- 新增Seccomp系统调用过滤对照实验。
+- 新增MaskedPaths与ReadonlyPaths对照实验。
+- 新增默认安全策略与用户策略合并验证。
+- 新增CLI参数及清理异常测试。
+- 新增统一集成测试入口。
+
+---
+
 ## v0.2.0 - Resource Management
 
 ### 新增功能

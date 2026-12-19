@@ -72,7 +72,7 @@ with TemporaryDirectory(prefix="agentflow-runtime-") as tmp:
     (lab / "work").mkdir()
     (lab / "runs").mkdir()
     isolated = prepare(lab, "isolated")
-    subprocess.run([sys.executable, "script/v0.1/smoke.py", isolated], check=True)
+    subprocess.run([sys.executable, "test/smoke.py", isolated], check=True)
     host = prepare(lab, "host")
 
     # 使用本地随机端口，测试结束后自动关闭服务。
