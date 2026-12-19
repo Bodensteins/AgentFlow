@@ -11,12 +11,19 @@ type Config struct {
 	WorkspaceMode string    `json:"workspace_mode"`
 	Network       string    `json:"network"`
 	Resources     Resources `json:"resources"`
+	Security      Security  `json:"security"`
 }
 
 type Resources struct {
 	CPUMillis int64 `json:"cpu_millis"`
 	MemoryMB  int64 `json:"memory_mb"`
 	PidsLimit int64 `json:"pids_limit"`
+}
+
+type Security struct {
+	DenySyscalls  []string `json:"deny_syscalls"`
+	MaskedPaths   []string `json:"masked_paths"`
+	ReadonlyPaths []string `json:"readonly_paths"`
 }
 
 // 读取policy.json

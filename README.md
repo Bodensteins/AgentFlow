@@ -107,6 +107,7 @@ AgentFlow/
 │       ├── output.go
 │       └── stats.go
 ├── script/
+├── tests/
 └── doc/
     ├── ChangeLog.md
     └── RoadMap.md
@@ -118,7 +119,8 @@ AgentFlow/
 | internal/policy | 策略定义与解析 |
 | internal/oci | OCI配置生成 |
 | internal/runner | 容器执行与资源监控 |
-| script | 实验脚本与集成测试 |
+| script | 分版本实验脚本与集成用例 |
+| tests | 统一测试入口、CLI和运行时测试 |
 | doc | 项目文档与实验报告 |
 
 ## 环境要求
@@ -363,6 +365,7 @@ AgentFlow通过JSON返回任务执行状态、程序输出和资源统计。
 |---|---|
 | cli_exit_code | AgentFlow退出码 |
 | workload_started | 容器初始化进程启动标记 |
+| cleanup_error | 清理失败时返回错误详情，退出码为125，保留任务输出和资源统计 |
 | timed_out | 是否超时 |
 | cancelled | 是否主动取消 |
 | stdout | 标准输出 |
@@ -397,10 +400,10 @@ AgentFlow通过JSON返回任务执行状态、程序输出和资源统计。
 ## 集成测试
 
 ```bash
-bash script/v0.2/resources_test.sh
+bash test/run_all.sh
 ```
 
-测试覆盖正常执行、CPU节流、内存超限、进程数量超限、超时控制及运行状态目录清理。
+统一入口依次检查CLI、清理失败时的JSON、基础执行、网络隔离、资源限制和安全策略。脚本会创建临时Bundle并启动本地HTTP服务，任一套测试失败即返回非零退出码。
 
 ## 项目文档
 

@@ -1,9 +1,18 @@
 {
-    "workspace_mode": "ro",
+    "workspace_mode": "rw",
     "network": "isolated",
     "resources": {
         "cpu_millis": 200,
         "memory_mb": 128,
         "pids_limit": 32
+    },
+    "security": {
+        "masked_paths": [
+            "/work/.env",
+            "/work/.git"
+        ],
+        "readonly_paths": [
+            "/work/config"
+        ]
     }
 }

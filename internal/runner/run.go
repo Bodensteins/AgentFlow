@@ -3,12 +3,15 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"time"
+
+	"example.com/agentflow/internal/exitcode"
 )
 
 func Run(bundle string, timeout time.Duration) int {
@@ -17,7 +20,7 @@ func Run(bundle string, timeout time.Duration) int {
 	stateDir, err := os.MkdirTemp("", "agentflow-runc-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建状态目录失败", err)
-		return 125
+		return exitcode.RuntimeError
 	}
 
 	// 复用temp生成的目录随机后缀作为容器ID
@@ -72,53 +75,21 @@ func Run(bundle string, timeout time.Duration) int {
 	_, pidErr := os.Stat(pidFile)
 	workloadStarted := pidErr == nil
 
-	// runc --root stateDir delete force, containerID
-	// runc自动运行清理容器的过程
-	// delete --force删除所有状态内容
-	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 12*time.Second)
-	output, cleanupErr := exec.CommandContext(
-		cleanupCtx,
-		"runc",
-		"--systemd-cgroup",
-		"--root", stateDir,
-		"delete",
-		"--force",
-		containerID,
-	).CombinedOutput()
-	cancelCleanup()
-
-	if cleanupErr != nil {
-		fmt.Fprintf(os.Stderr, "清理容器失败（%s）：%v\n%s", stateDir, cleanupErr, output)
-		return 125
-	}
-
-	if err := os.Remove(pidFile); err != nil && !os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, "删除 PID 文件失败", err)
-		return 125
-	}
-
-	if removeErr := os.Remove(stateDir); removeErr != nil {
-		fmt.Fprintln(os.Stderr, "删除状态目录失败", removeErr)
-		return 125
-	}
+	cleanupErr := cleanup(stateDir, containerID, pidFile)
 
 	// 先把结束码存下来
-	code := 0
-	if err != nil {
-		code = 1
-		if timedOut {
-			code = 124
-		} else if cancelled {
-			code = 130
-		} else if !workloadStarted {
-			code = 125
-			if stderr.String() == "" {
-				fmt.Fprintln(&stderr, "容器启动失败", err)
-			}
-		} else if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() >= 0 {
-			code = exitErr.ExitCode()
+	code := resolveExitCode(err, ctxErr, cleanupErr, workloadStarted)
+
+	// 如果容器启动失败时的错误信息
+	if err != nil && !timedOut && !cancelled && stderr.String() == "" {
+		if !workloadStarted {
+			fmt.Fprintln(&stderr, "容器启动失败", err)
 		} else {
-			fmt.Fprintln(&stderr, "执行失败", err)
+			var exitErr *exec.ExitError
+
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() < 0 {
+				fmt.Fprintln(&stderr, "执行失败", err)
+			}
 		}
 	}
 
@@ -135,11 +106,44 @@ func Run(bundle string, timeout time.Duration) int {
 		"resources":        stats,
 	}
 
+	if cleanupErr != nil {
+		result["cleanup_error"] = cleanupErr.Error()
+	}
+
 	// 将输出信息转为json
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fmt.Fprintln(os.Stderr, "输出 JSON 失败", err)
-		return 125
+		return exitcode.RuntimeError
 	}
 
 	return code
+}
+
+// 使用独立的超时上下文，任务超时或取消后仍能清理容器。
+func cleanup(stateDir, containerID, pidFile string) error {
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 12*time.Second)
+	output, cleanupErr := exec.CommandContext(
+		cleanupCtx,
+		"runc",
+		"--systemd-cgroup",
+		"--root", stateDir,
+		"delete",
+		"--force",
+		containerID,
+	).CombinedOutput()
+	cancelCleanup()
+
+	if cleanupErr != nil {
+		return fmt.Errorf("清理容器失败（%s）：%w\n%s", stateDir, cleanupErr, output)
+	}
+
+	if err := os.Remove(pidFile); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("删除PID文件失败：%w", err)
+	}
+
+	if removeErr := os.Remove(stateDir); removeErr != nil {
+		return fmt.Errorf("删除状态目录失败：%w", removeErr)
+	}
+
+	return nil
 }
