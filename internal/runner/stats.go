@@ -16,6 +16,8 @@ type ResourceStats struct {
 	MemoryPeakBytes  uint64 `json:"memory_peak_bytes"`
 	OOMKills         uint64 `json:"oom_kills"`
 	PidsLimitHits    uint64 `json:"pids_limit_hits"`
+
+	SampleStage string `json:"sample_stage"`
 }
 
 // 读取单个数值的文件
@@ -93,20 +95,10 @@ func readResourceStats(cg string) (ResourceStats, error) {
 }
 
 // 根据pid获取Cgroup路径
-func getCgroupPath(pidFile string) (string, error) {
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		return "", err
-	}
-
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil {
-		return "", err
-	}
-
+func getCgroupPath(pid int) (string, error) {
 	path := fmt.Sprintf("/proc/%d/cgroup", pid)
 
-	data, err = os.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
@@ -115,34 +107,32 @@ func getCgroupPath(pidFile string) (string, error) {
 		strings.TrimSpace(string(data)),
 		"0::",
 	)
+
 	if !ok {
-		return "", fmt.Errorf("无法获取 Cgroup v2 路径")
+		return "", fmt.Errorf("无法获取Cgroup v2路径")
 	}
 
 	return filepath.Join("/sys/fs/cgroup", cgPath), nil
 }
 
-// 资源采集
-func monitorResources(ctx context.Context, pidFile string) *ResourceStats {
+// 资源采样
+func monitorResources(
+	ctx context.Context,
+	cg string,
+) *ResourceStats {
+
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
-	var cg string
 	var latest *ResourceStats
 
-	sample := func() {
-		if cg == "" {
-			path, err := getCgroupPath(pidFile)
-			if err != nil {
-				return
-			}
-			cg = path
-		}
-
+	sample := func(stage string) {
 		stats, err := readResourceStats(cg)
 		if err != nil {
 			return
 		}
+
+		stats.SampleStage = stage
 
 		if latest == nil {
 			latest = new(ResourceStats)
@@ -151,15 +141,16 @@ func monitorResources(ctx context.Context, pidFile string) *ResourceStats {
 		*latest = stats
 	}
 
+	// 初始采样
+	sample("initial")
+
 	for {
 		select {
-		// 周期性采样资源统计数据
 		case <-ticker.C:
-			sample()
+			sample("periodic")
 
-		// 等待上下文ctx的cancel()，传回最后一次采样
 		case <-ctx.Done():
-			sample()
+			sample("on_stop")
 			return latest
 		}
 	}

@@ -3,44 +3,45 @@ package runner
 import (
 	"context"
 	"errors"
-	"os/exec"
 
 	"example.com/agentflow/internal/exitcode"
 )
 
-// resolveExitCode 根据任务执行结果确定CLI退出码
-func resolveExitCode(
+// ExitCode 将Linux进程退出状态转换为退出码
+func (e ProcessExit) ExitCode() int {
+	if e.Status.Exited() {
+		return e.Status.ExitStatus()
+	}
+
+	if e.Status.Signaled() {
+		return 128 + int(e.Status.Signal())
+	}
+
+	return exitcode.Failure
+}
+
+// resolveCLIExitCode 确定AgentFlow最终退出码
+func resolveCLIExitCode(
+	exit ProcessExit,
 	runErr error,
-	ctxErr error,
 	cleanupErr error,
-	workloadStarted bool,
 ) int {
 
 	if cleanupErr != nil {
 		return exitcode.RuntimeError
 	}
 
-	if runErr == nil {
-		return exitcode.Success
-	}
-
-	if errors.Is(ctxErr, context.DeadlineExceeded) {
+	if errors.Is(runErr, context.DeadlineExceeded) {
 		return exitcode.Timeout
 	}
 
-	if errors.Is(ctxErr, context.Canceled) {
+	if errors.Is(runErr, context.Canceled) {
 		return exitcode.Interrupted
 	}
 
-	if !workloadStarted {
+	if runErr != nil {
 		return exitcode.RuntimeError
 	}
 
-	var exitErr *exec.ExitError
-
-	if errors.As(runErr, &exitErr) && exitErr.ExitCode() >= 0 {
-		return exitErr.ExitCode()
-	}
-
-	return exitcode.Failure
+	return exit.ExitCode()
 }

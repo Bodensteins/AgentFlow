@@ -6,144 +6,218 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"time"
 
 	"example.com/agentflow/internal/exitcode"
+	"example.com/agentflow/internal/oci"
+	"golang.org/x/sys/unix"
 )
 
+// 从创建容器开始，到返回退出码结束
 func Run(bundle string, timeout time.Duration) int {
-	// 从创建stateDir开始，到返回退出码结束
-	// 创建容器临时状态目录
-	stateDir, err := os.MkdirTemp("", "agentflow-runc-")
+	// 0. 读取资源采样模式
+	samplingMode, err := oci.ReadSamplingMode(bundle)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "创建状态目录失败", err)
+		fmt.Fprintln(os.Stderr, "读取采样模式失败", err)
 		return exitcode.RuntimeError
 	}
 
-	// 复用temp生成的目录随机后缀作为容器ID
-	containerID := filepath.Base(stateDir)
+	// 1. 启用Subreaper
+	if err := enableSubreaper(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return exitcode.RuntimeError
+	}
 
+	// 2. 创建容器
+	container, err := NewContainer(bundle)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "初始化容器失败", err)
+		return exitcode.RuntimeError
+	}
+
+	// 3. 创建信号和超时Context
 	// runc组装用户输入的命令
-
 	// 使用signal.NotifyContext接收中断信号，如Ctrl C
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt)
 	// 退出时解除信号监听
 	defer stopSignals()
 	// 超时中断
 	ctx, cancel := context.WithTimeout(signalCtx, timeout)
-	//fmt.Println(*bundle)
-	// runc --root stateDir run --keep --pid-file "xxx" --bundle "xxx" learning-timeout
-	pidFile := filepath.Join(stateDir, "init.pid")
-	cmd := exec.CommandContext(
-		ctx,
-		"runc",
-		"--systemd-cgroup",
-		"--root", stateDir,
-		"run",
-		"--keep",
-		"--pid-file", pidFile,
-		"--bundle", bundle,
-		containerID,
-	)
+	defer cancel()
 
-	// 将命令的输出存至缓冲区
+	// 4. 创建输出缓冲区和管道
 	var stdout, stderr CappedOutput
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// 标准输出管道
+	stdoutPipe, err := newOutputPipe(&stdout)
+	if err != nil {
+		os.Remove(container.StateDir)
+		fmt.Fprintln(os.Stderr, "创建stdout管道失败", err)
+		return exitcode.RuntimeError
+	}
+	// 标准错误管道
+	stderrPipe, err := newOutputPipe(&stderr)
+	if err != nil {
+		// 记得关掉标准输出管道
+		stdoutPipe.writer.Close()
+		stdoutPipe.wait()
+		os.Remove(container.StateDir)
+		fmt.Fprintln(os.Stderr, "创建stderr管道失败", err)
+		return exitcode.RuntimeError
+	}
 
-	cmd.WaitDelay = time.Second // 管道等待的上限1秒
-	statsCh := make(chan *ResourceStats, 1)
-	// 创建资源监控协程
-	go func() {
-		statsCh <- monitorResources(ctx, pidFile)
-	}()
-	// 执行用户命令
-	err = cmd.Run()
-	ctxErr := ctx.Err()
-	timedOut := err != nil && ctxErr == context.DeadlineExceeded
-	cancelled := err != nil && ctxErr == context.Canceled
-	cancel()
+	// 5. 执行容器生命周期
+	var exit ProcessExit
+	var stats *ResourceStats
+	var cgErr error
+	workloadStarted := false
 
-	// 从channel接收资源统计结果
-	// 必须放在cancel()之后，否则会死锁
-	stats := <-statsCh
+	//创建容器
+	runErr := container.Create(ctx, stdoutPipe, stderrPipe)
 
-	// 检查容器初始主进程pid是否存在
-	_, pidErr := os.Stat(pidFile)
-	workloadStarted := pidErr == nil
+	if runErr == nil { // 创建时没有发生错误
+		// 容器创建完成，提前获取Cgroup路径
+		var cg string
+		cg, cgErr = container.CgroupPath()
+		var stopMonitor context.CancelFunc
+		var statsCh chan *ResourceStats
 
-	cleanupErr := cleanup(stateDir, containerID, pidFile)
+		// 只有periodic模式下才会周期性采样
+		if cgErr == nil && samplingMode == "periodic" {
+			// 资源监控使用独立Context
+			var monitorCtx context.Context
+			monitorCtx, stopMonitor = context.WithCancel(
+				context.Background(),
+			)
+			statsCh = make(chan *ResourceStats, 1)
+			go func() {
+				statsCh <- monitorResources(monitorCtx, cg)
+			}()
+		}
 
-	// 先把结束码存下来
-	code := resolveExitCode(err, ctxErr, cleanupErr, workloadStarted)
+		// 启动用户程序
+		runErr = container.Start(ctx)
 
-	// 如果容器启动失败时的错误信息
-	if err != nil && !timedOut && !cancelled && stderr.String() == "" {
-		if !workloadStarted {
-			fmt.Fprintln(&stderr, "容器启动失败", err)
-		} else {
-			var exitErr *exec.ExitError
+		if runErr == nil { // 启动时没有错误
+			workloadStarted = true
+			// 等待容器退出、超时或取消
+			exit, runErr = container.Wait(ctx)
+		}
 
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() < 0 {
-				fmt.Fprintln(&stderr, "执行失败", err)
+		// 停止资源监控并获取最终统计
+		// 分两种模式，由stopMonitor是否为空判断
+		if stopMonitor != nil {
+			stopMonitor()
+			stats = <-statsCh
+		} else if cgErr == nil && workloadStarted {
+			// final模式下存在采样和cgroup回收竞争的问题
+			// cgroup可能在采样前就被回收，导致无法采样
+			var snapshot ResourceStats
+			snapshot, cgErr = readResourceStats(cg)
+
+			if cgErr == nil {
+				snapshot.SampleStage = "on_stop"
+				stats = &snapshot
 			}
+
 		}
 	}
 
-	// 保存结束码、超时判断、输出流、错误流以及资源统计信息至map
+	// 创建或启动阶段也可能发生超时
+	if runErr != nil && !workloadStarted && ctx.Err() != nil {
+		runErr = ctx.Err()
+	}
+
+	// 6. 清理容器
+	cleanupErr := container.Cleanup()
+
+	// 7. 等待输出复制完成
+	stdoutErr := stdoutPipe.wait()
+	stderrErr := stderrPipe.wait()
+
+	if runErr == nil {
+		runErr = errors.Join(stdoutErr, stderrErr)
+	}
+
+	// 8. 解析执行状态
+	timedOut := errors.Is( // 超时
+		runErr,
+		context.DeadlineExceeded,
+	)
+
+	cancelled := errors.Is( // 主动取消
+		runErr,
+		context.Canceled,
+	)
+
+	code := resolveCLIExitCode( // 解析退出码
+		exit,
+		runErr,
+		cleanupErr,
+	)
+
+	// 解析任务状态与失败原因
+	status, failureReason := resolveStatus(
+		exit,
+		runErr,
+		cleanupErr,
+		workloadStarted,
+		stats,
+	)
+
+	if runErr != nil &&
+		!timedOut &&
+		!cancelled &&
+		stderr.String() == "" {
+		fmt.Fprintln(&stderr, runErr)
+	}
+
+	// 9. 组装执行结果
 	result := map[string]any{
-		"cli_exit_code":    code,
-		"timed_out":        timedOut,
-		"cancelled":        cancelled,
-		"workload_started": workloadStarted,
-		"stdout":           stdout.String(),
-		"stderr":           stderr.String(),
-		"stdout_truncated": stdout.Truncated(),
-		"stderr_truncated": stderr.Truncated(),
-		"resources":        stats,
+		"status":             status,
+		"cli_exit_code":      code,
+		"workload_exit_code": nil,
+		"timed_out":          timedOut,
+		"cancelled":          cancelled,
+		"workload_started":   workloadStarted,
+		"stdout":             stdout.String(),
+		"stderr":             stderr.String(),
+		"stdout_truncated":   stdout.Truncated(),
+		"stderr_truncated":   stderr.Truncated(),
+		"resources":          stats,
+		"sampling_mode":      samplingMode,
+	}
+
+	// 容器进程退出码
+	if exit.Valid {
+		result["workload_exit_code"] = exit.ExitCode()
+	}
+
+	// 失败原因
+	if failureReason != "" {
+		result["failure_reason"] = failureReason
+	}
+
+	// 进程终止信号
+	if exit.Valid && exit.Status.Signaled() {
+		result["signal"] = unix.SignalName(
+			exit.Status.Signal(),
+		)
 	}
 
 	if cleanupErr != nil {
 		result["cleanup_error"] = cleanupErr.Error()
 	}
 
-	// 将输出信息转为json
+	if cgErr != nil {
+		result["resource_error"] = cgErr.Error()
+	}
+
+	// 10. 输出JSON
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-		fmt.Fprintln(os.Stderr, "输出 JSON 失败", err)
+		fmt.Fprintln(os.Stderr, "输出JSON失败", err)
 		return exitcode.RuntimeError
 	}
 
 	return code
-}
-
-// 使用独立的超时上下文，任务超时或取消后仍能清理容器。
-func cleanup(stateDir, containerID, pidFile string) error {
-	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 12*time.Second)
-	output, cleanupErr := exec.CommandContext(
-		cleanupCtx,
-		"runc",
-		"--systemd-cgroup",
-		"--root", stateDir,
-		"delete",
-		"--force",
-		containerID,
-	).CombinedOutput()
-	cancelCleanup()
-
-	if cleanupErr != nil {
-		return fmt.Errorf("清理容器失败（%s）：%w\n%s", stateDir, cleanupErr, output)
-	}
-
-	if err := os.Remove(pidFile); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("删除PID文件失败：%w", err)
-	}
-
-	if removeErr := os.Remove(stateDir); removeErr != nil {
-		return fmt.Errorf("删除状态目录失败：%w", removeErr)
-	}
-
-	return nil
 }

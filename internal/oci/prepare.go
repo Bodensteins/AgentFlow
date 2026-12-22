@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"example.com/agentflow/internal/policy"
 )
+
+const SamplingModeKey = "dev.agentflow.sampling-mode"
 
 // Prepare 根据执行策略生成OCI配置
 func Prepare(configPath, workspace string, cfg policy.Config) error {
@@ -48,5 +51,47 @@ func Prepare(configPath, workspace string, cfg policy.Config) error {
 		return err
 	}
 
+	// 写入资源采样模式
+	annotations, ok := config["annotations"].(map[string]any)
+	if !ok {
+		annotations = make(map[string]any)
+		config["annotations"] = annotations
+	}
+	mode := cfg.Resources.SamplingMode
+	if mode == "" {
+		mode = policy.DefaultSamplingMode
+	}
+
+	annotations[SamplingModeKey] = mode
+
 	return json.NewEncoder(os.Stdout).Encode(config)
+}
+
+// ReadSamplingMode 从OCI配置读取资源采样模式
+func ReadSamplingMode(bundle string) (string, error) {
+	data, err := os.ReadFile(
+		filepath.Join(bundle, "config.json"),
+	)
+	if err != nil {
+		return "", err
+	}
+
+	var config struct {
+		Annotations map[string]string `json:"annotations"`
+	}
+
+	if err := json.Unmarshal(data, &config); err != nil {
+		return "", err
+	}
+
+	mode := config.Annotations[SamplingModeKey]
+
+	switch mode {
+	case "":
+		return policy.DefaultSamplingMode, nil
+	case "final", "periodic":
+		return mode, nil
+	default:
+		return "", fmt.Errorf("不支持的采样模式: %s", mode)
+	}
 }

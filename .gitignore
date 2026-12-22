@@ -17,3 +17,5 @@ script/
 
 # 环境变量
 .env
+
+internal/runner/reaper_linux_test.go

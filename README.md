@@ -1,455 +1,225 @@
 # AgentFlow
 
-基于Go、OCI和runc实现的轻量级AI Agent沙箱运行时。
+AgentFlow是一个用Go实现的轻量级AI Agent沙箱运行时。它基于OCI和runc执行命令，让调用方为每次任务指定可访问的文件、网络环境、资源配额和执行时限，并通过JSON获取执行结果。
 
-AgentFlow面向AI Agent执行Shell命令、运行代码、操作文件等场景，通过Linux内核提供的隔离机制和资源控制机制，为任务提供可配置、可限制、可观测的执行环境。
+**v0.4.0** · Linux / WSL2 · Rootless runc · Cgroup v2
 
-项目使用声明式安全策略描述任务的执行权限，通过OCI Runtime Specification生成容器运行配置，使用runc管理容器生命周期，并以结构化JSON返回执行结果和资源使用情况。
+[快速开始](#quick-start) · [命令行](#cli) · [执行策略](#policy) · [资源监控](#monitoring) · [执行结果](#results) · [运行原理](#runtime) · [测试](#tests)
 
-## 核心特性
+## 适用场景
 
-- **进程隔离**：基于Linux Namespace和OCI容器提供独立的进程执行环境。
-- **文件系统控制**：支持Workspace挂载、只读访问、读写访问、敏感路径遮蔽和指定目录只读。
-- **网络隔离**：支持独立网络命名空间和宿主机网络模式。
-- **资源限制**：基于Cgroup v2限制CPU、内存和任务数量。
-- **资源监控**：采集CPU使用时间、CPU节流时间、内存峰值、OOM事件和进程限制事件。
-- **系统调用过滤**：基于Seccomp限制指定系统调用。
-- **权限控制**：清空Linux Capabilities，启用NoNewPrivileges和只读根文件系统。
-- **生命周期管理**：支持执行超时、主动取消、容器清理和临时状态管理。
-- **输出控制**：分别捕获标准输出和标准错误，限制输出缓冲区大小。
-- **声明式策略**：通过JSON文件统一管理沙箱执行策略。
-- **结构化结果**：以JSON格式返回执行状态、输出内容和资源统计信息。
-- **Rootless运行**：支持普通用户通过runc和systemd运行容器。
+例如，代码审查Agent需要读取仓库、运行检查命令并返回结果。调用方可以将项目目录只读挂载到`/work`，遮蔽`.env`和`.git`，启用网络隔离，再为任务分配0.2核CPU、128MiB内存和5秒执行时间。
 
-## 项目背景
+如果任务需要修改代码，可以将工作目录切换为读写模式，同时保持`/work/config`只读。写入挂载目录的内容会保留在宿主机上。
 
-AI Agent在执行任务时，通常需要调用外部工具完成以下操作。
-
-- 执行模型生成的Shell命令
-- 运行Python、Go等程序
-- 读取和修改项目文件
-- 安装依赖和执行构建任务
-- 调用网络服务
-
-直接在宿主机执行这些操作可能产生多种问题。
-
-| 问题 | AgentFlow的处理方式 |
+| 能力 | 实现方式 |
 |---|---|
-| 任务陷入死循环 | 执行超时与CPU配额 |
-| 程序持续申请内存 | 内存上限与OOM事件监控 |
-| 大量创建子进程 | PIDs限制 |
-| 修改宿主机敏感文件 | Workspace控制与路径保护 |
-| 读取项目中的敏感信息 | MaskedPaths |
-| 访问宿主机网络服务 | Network Namespace |
-| 调用高风险系统调用 | Seccomp过滤 |
-| 程序尝试提升权限 | Capabilities与NoNewPrivileges |
-| 持续产生大量输出 | 有限输出缓冲区 |
-| 任务异常终止 | 容器强制清理 |
+| 执行环境 | 使用已有OCI Bundle，通过rootless runc创建和运行容器 |
+| 文件访问 | 只读根文件系统、Workspace绑定挂载、路径遮蔽和局部只读 |
+| 网络访问 | 独立Network Namespace或共享宿主机网络 |
+| 进程权限 | 清空Capabilities、启用NoNewPrivileges、通过Seccomp过滤系统调用 |
+| 资源管理 | 通过Cgroup v2限制CPU、内存和任务数量，记录资源使用与限制事件 |
+| 生命周期 | 分阶段创建、启动、等待、终止和清理容器，支持超时和Ctrl+C取消 |
+| 输出管理 | 独立采集stdout和stderr，每路最多保留64KiB |
+| 结果反馈 | 区分CLI退出码、任务退出码、终止信号和失败原因 |
 
-AgentFlow将这些控制能力整合到统一的任务执行流程中，使调用方能够通过策略文件管理任务权限，并根据执行结果进行后续处理。
-
-## 技术栈
-
-| 技术 | 用途 |
-|---|---|
-| Go | 核心运行时与CLI开发 |
-| OCI Runtime Specification | 容器运行配置标准 |
-| runc | 容器创建与生命周期管理 |
-| Linux Namespace | 进程、网络、挂载等资源隔离 |
-| Cgroup v2 | 资源限制与使用情况统计 |
-| systemd | Rootless环境下的Cgroup管理 |
-| Seccomp | 系统调用过滤 |
-| Linux Capabilities | 进程权限控制 |
-| BusyBox | 轻量级实验Rootfs |
-| Python | 集成测试与实验数据处理 |
-| Bash | 自动化测试与环境构建 |
-
-## 系统架构
-
-```mermaid
-flowchart TD
-    A[User / AI Agent] --> B[AgentFlow CLI]
-
-    B --> C[Policy Manager]
-    D[policy.json] --> C
-
-    C --> E[OCI Config Builder]
-    F[Original OCI Config] --> E
-
-    E --> G[OCI Bundle]
-
-    G --> H[Runtime Runner]
-
-    H --> I[runc]
-    H --> J[Resource Monitor]
-    H --> K[Output Capture]
-    H --> L[Timeout and Cancellation]
-
-    I --> M[Linux Kernel]
-
-    M --> N[Namespaces]
-    M --> O[Cgroup v2]
-    M --> P[Seccomp]
-    M --> Q[Capabilities]
-    M --> R[Mounts]
-
-    O --> J
-
-    I --> S[Execution Result]
-    J --> S
-    K --> S
-    L --> S
-
-    S --> T[JSON Output]
-```
-
-### 核心模块
-
-| 模块 | 职责 |
-|---|---|
-| CLI | 解析用户命令和参数，调用对应功能 |
-| Policy | 读取、校验和合并执行策略 |
-| OCI | 将执行策略转换为OCI运行配置 |
-| Runner | 管理容器执行、超时、取消和清理 |
-| Resource Monitor | 采集容器资源使用情况 |
-| Output Capture | 捕获并限制任务输出 |
-| ExitCode | 统一管理CLI退出码 |
-
-## 工作流程
-
-AgentFlow将一次任务执行分为配置准备和容器执行两个阶段。
-
-### 1. Prepare
-
-读取已有的OCI配置文件和用户策略，生成新的容器运行配置。
-
-```text
-OCI Config + Workspace + Policy
-               │
-               ▼
-        Read and Validate
-               │
-               ▼
-        Apply Workspace
-               │
-               ▼
-         Apply Network
-               │
-               ▼
-        Apply Resources
-               │
-               ▼
-         Apply Security
-               │
-               ▼
-       Updated OCI Config
-```
-
-### 2. Run
-
-运行准备好的OCI Bundle，监控任务状态并收集执行结果。
-
-```text
-            OCI Bundle
-                │
-                ▼
-      Create Runtime State
-                │
-                ▼
-           Start runc
-                │
-       ┌────────┼────────┐
-       ▼        ▼        ▼
-    Resource  Output   Context
-    Monitor   Capture  Control
-       │        │        │
-       └────────┼────────┘
-                ▼
-         Wait for Exit
-                │
-                ▼
-        Cleanup Container
-                │
-                ▼
-          JSON Result
-```
-
-## 环境要求
-
-- Linux或WSL2
-- Go 1.27.4
-- runc
-- Cgroup v2
-- systemd
-- dbus-user-session
-- BusyBox Static
-- Python 3
-- Bash
-
-当前开发环境使用Ubuntu 22.04和WSL2。
-
-### 安装运行依赖
-
-```bash
-sudo apt update
-
-sudo apt install -y \
-    runc \
-    busybox-static \
-    dbus-user-session \
-    python3
-```
-
-### 检查运行环境
-
-```bash
-go version
-
-runc --version
-
-stat -fc %T /sys/fs/cgroup
-
-ps -p 1 -o pid,comm
-
-systemctl --user is-system-running
-```
-
-Cgroup文件系统类型应为`cgroup2fs`，PID 1应为`systemd`。
-
-### 检查Cgroup控制器
-
-```bash
-cg="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service"
-
-cat "$cg/cgroup.controllers"
-
-cat "$cg/cgroup.subtree_control"
-```
-
-资源限制功能需要`cpu`、`memory`和`pids`控制器。
-
-如果当前用户未获得相应控制器的管理权限，可以通过systemd配置资源控制器委托。
-
-```bash
-sudo mkdir -p /etc/systemd/system/user@.service.d
-
-sudo tee /etc/systemd/system/user@.service.d/delegate.conf <<'EOF'
-[Service]
-Delegate=cpu memory pids
-EOF
-
-sudo systemctl daemon-reload
-```
-
-重新启动用户会话，使配置生效。
-
-WSL2用户可以在Windows PowerShell中执行以下命令后重新进入WSL。
-
-```powershell
-wsl --shutdown
-```
+<a id="quick-start"></a>
 
 ## 快速开始
 
-### 1. 编译项目
+以下命令在项目根目录的同一个Bash会话中执行。示例使用静态链接的BusyBox构建最小根文件系统，让容器读取宿主机工作目录中的`input.txt`。
 
-在项目根目录执行以下命令。
+### 1. 准备环境
+
+开发环境使用WSL2、Ubuntu 22.04、Go 1.27.4和runc 1.3.4。Go工具链版本以[go.mod](go.mod)为准。运行环境需要启用systemd和Cgroup v2，普通用户能够访问systemd用户会话。
+
+在Ubuntu中安装运行和测试依赖。Go需要单独安装。
+
+```bash
+sudo apt update
+sudo apt install -y runc busybox-static dbus-user-session python3
+```
+
+检查运行环境。
+
+```bash
+go version
+runc --version
+ps -p 1 -o comm=
+stat -fc %T /sys/fs/cgroup
+systemctl --user is-system-running
+
+unit="user@$(id -u).service"
+cg="/sys/fs/cgroup$(systemctl show "$unit" -p ControlGroup --value)"
+cat "$cg/cgroup.controllers"
+cat "$cg/cgroup.subtree_control"
+```
+
+PID 1应为`systemd`，Cgroup文件系统类型应为`cgroup2fs`。使用完整资源限制时，检查用户会话能否向子Cgroup下放`cpu`、`memory`和`pids`控制器。
+
+<details>
+<summary>WSL2下缺少控制器或用户会话时的排查方法</summary>
+
+如果PID 1不是systemd，在WSL发行版的`/etc/wsl.conf`中启用systemd，保留已有配置。
+
+```ini
+[boot]
+systemd=true
+```
+
+如果`systemctl --user`无法连接用户总线，确认已安装`dbus-user-session`，并检查`/run/user/$(id -u)/bus`是否存在。
+
+如果当前用户缺少所需的控制器委托，可以为该用户的systemd服务添加配置。
+
+```bash
+sudo systemctl edit "user@$(id -u).service"
+```
+
+在编辑器中加入以下内容。
+
+```ini
+[Service]
+Delegate=cpu memory pids
+```
+
+保存工作后，在Windows PowerShell中执行`wsl --shutdown`，重新进入WSL并检查控制器。该命令会停止当前所有运行中的WSL发行版。
+
+</details>
+
+### 2. 编译AgentFlow
 
 ```bash
 go build -o agentflow .
-```
-
-查看帮助信息。
-
-```bash
 ./agentflow --help
 ```
 
-### 2. 创建OCI Bundle
+### 3. 构建最小OCI Bundle
 
-创建临时实验目录，并使用BusyBox构建最小Rootfs。
+OCI Bundle由描述进程和隔离配置的`config.json`以及容器根文件系统`rootfs/`组成。示例将原始配置保存在Bundle外，方便调整策略后重新生成配置。
 
 ```bash
 mkdir -p "$PWD/tmp"
-
 demo=$(mktemp -d "$PWD/tmp/agentflow-demo.XXXXXX")
-
 bundle="$demo/bundle"
 workspace="$demo/workspace"
 
-mkdir -p "$bundle/rootfs/bin"
-mkdir -p "$bundle/rootfs/work"
-mkdir -p "$workspace"
+mkdir -p "$bundle/rootfs/bin" "$bundle/rootfs/work" "$workspace"
+cp /bin/busybox "$bundle/rootfs/bin/busybox"
+printf 'Hello AgentFlow\n' > "$workspace/input.txt"
 
-cp /bin/busybox "$bundle/rootfs/bin/"
-
-echo "Hello AgentFlow" > "$workspace/input.txt"
-```
-
-使用runc生成基础OCI配置。
-
-```bash
 runc spec --rootless --bundle "$bundle"
 ```
 
-设置容器执行命令。
+设置执行命令和工作目录，关闭交互终端，仅保留示例需要的基础挂载。
 
 ```bash
-python3 - "$bundle/config.json" <<'PY'
+python3 - "$bundle/config.json" "$demo/base.json" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-path = Path(sys.argv[1])
-config = json.loads(path.read_text())
+source, target = map(Path, sys.argv[1:])
+config = json.loads(source.read_text())
 
 config["process"]["terminal"] = False
 config["process"]["cwd"] = "/work"
-
 config["process"]["args"] = [
-    "/bin/busybox",
-    "cat",
-    "/work/input.txt"
+    "/bin/busybox", "cat", "/work/input.txt"
 ]
-
 config["mounts"] = [
     mount for mount in config["mounts"]
     if mount["destination"] in ("/proc", "/dev")
 ]
 
-path.write_text(json.dumps(config, indent=2))
+target.write_text(json.dumps(config, indent=2))
 PY
 ```
 
-此时目录结构如下。
-
-```text
-agentflow-demo/
-├── bundle/
-│   ├── config.json
-│   └── rootfs/
-│       ├── bin/
-│       │   └── busybox
-│       └── work/
-└── workspace/
-    └── input.txt
-```
-
-### 3. 配置执行策略
-
-创建策略文件。
+### 4. 编写策略并生成运行配置
 
 ```bash
-cat > "$demo/policy.json" <<'EOF'
+cat > "$demo/policy.json" <<'JSON'
 {
   "workspace_mode": "ro",
   "network": "isolated",
   "resources": {
     "cpu_millis": 200,
     "memory_mb": 128,
-    "pids_limit": 32
+    "pids_limit": 32,
+    "sampling_mode": "periodic"
   }
 }
-EOF
+JSON
 ```
 
-该策略将Workspace设置为只读，启用网络隔离，并将CPU限制为0.2个逻辑核心、内存限制为128MiB、任务数量限制为32。
-
-### 4. 生成OCI配置
+`prepare`将生成的OCI配置写入标准输出。先写入临时文件，生成成功后再替换Bundle中的`config.json`。
 
 ```bash
-./agentflow prepare \
-    "$bundle/config.json" \
-    "$workspace" \
-    --policy "$demo/policy.json" \
-    > "$bundle/config.next.json" &&
-mv "$bundle/config.next.json" "$bundle/config.json"
+./agentflow prepare "$demo/base.json" "$workspace" \
+    --policy "$demo/policy.json" > "$bundle/config.next.json" &&
+    mv "$bundle/config.next.json" "$bundle/config.json"
 ```
-
-`prepare`将生成的OCI配置写入标准输出。
-
-使用临时文件保存结果，可以避免Shell重定向提前清空原始配置文件。
 
 ### 5. 执行任务
 
 ```bash
-./agentflow run \
-    --bundle "$bundle" \
-    --timeout 5s
+./agentflow run --bundle "$bundle" --timeout 5s
 ```
 
-示例输出如下。
+成功时，JSON中的关键字段如下。
 
 ```json
 {
-  "cancelled": false,
+  "status": "success",
   "cli_exit_code": 0,
-  "resources": null,
-  "stderr": "",
-  "stderr_truncated": false,
+  "workload_exit_code": 0,
+  "workload_started": true,
   "stdout": "Hello AgentFlow\n",
-  "stdout_truncated": false,
-  "timed_out": false,
-  "workload_started": true
+  "stderr": "",
+  "sampling_mode": "periodic"
 }
 ```
 
-短时间任务可能在资源采样前结束，此时`resources`为`null`。
+修改`$demo/base.json`中的`process.args`可以更换执行命令。修改命令或策略后，重新执行第4步中的`prepare`命令，再执行`run`。任务结束后可继续使用该Bundle和Workspace。
 
-## CLI使用说明
+<a id="cli"></a>
+
+## 命令行
 
 ### prepare
 
-根据Workspace和执行策略生成OCI配置。
-
 ```bash
 ./agentflow prepare <config.json> <workspace> <ro|rw>
-```
-
-也可以通过策略文件进行配置。
-
-```bash
 ./agentflow prepare <config.json> <workspace> --policy <policy.json>
 ```
 
 | 参数 | 说明 |
 |---|---|
-| `config.json` | 原始OCI配置文件 |
-| `workspace` | 宿主机工作目录 |
-| `ro` | Workspace只读挂载 |
-| `rw` | Workspace读写挂载 |
-| `--policy` | 指定策略文件 |
+| `config.json` | 原始OCI配置文件，包含待执行命令和根文件系统配置 |
+| `workspace` | 需要挂载到容器内`/work`的宿主机目录 |
+| `ro` / `rw` | 简写模式，指定只读或读写权限，使用默认网络和安全策略 |
+| `--policy` | 从JSON文件读取完整策略 |
+
+保留原始OCI配置用于重复生成。不要把输入文件同时用作Shell的`>`重定向目标，Shell会在程序读取前清空文件。
 
 ### run
 
-执行已经准备好的OCI Bundle。
-
 ```bash
-./agentflow run --bundle <bundle> --timeout <duration>
+./agentflow run --bundle <bundle> [--timeout <duration>]
 ```
 
 | 参数 | 说明 | 默认值 |
 |---|---|---|
-| `--bundle` | OCI Bundle目录 | 必填 |
-| `--timeout` | 任务执行超时时间 | `2s` |
+| `--bundle` | 包含`config.json`和根文件系统的目录 | 必填 |
+| `--timeout` | 正数时长，支持`500ms`、`5s`、`1m30s`等Go Duration格式 | `2s` |
 
-超时时间使用Go的Duration格式。
+`run`直接读取Bundle中的`config.json`。它不会重新读取`policy.json`或自动执行`prepare`。请使用可信的OCI基础配置和Rootfs。容器与宿主机共享Linux内核。
 
-```text
-500ms
-2s
-30s
-1m
-1m30s
-```
-
-`run`直接使用Bundle中的`config.json`，执行前需要通过`prepare`应用策略。
+<a id="policy"></a>
 
 ## 执行策略
 
-AgentFlow使用JSON文件统一描述任务的文件系统权限、网络权限、资源配额和安全规则。
-
-完整策略示例如下。
+项目根目录提供[示例策略](policy.json)。以下示例允许修改源码、保护配置目录并禁止创建目录。
 
 ```json
 {
@@ -458,663 +228,269 @@ AgentFlow使用JSON文件统一描述任务的文件系统权限、网络权限�
   "resources": {
     "cpu_millis": 200,
     "memory_mb": 128,
-    "pids_limit": 32
+    "pids_limit": 32,
+    "sampling_mode": "periodic"
   },
   "security": {
-    "deny_syscalls": [
-      "mkdir",
-      "mkdirat"
-    ],
-    "masked_paths": [
-      "/work/.env",
-      "/work/.git"
-    ],
-    "readonly_paths": [
-      "/work/config"
-    ]
+    "deny_syscalls": ["mkdir", "mkdirat"],
+    "masked_paths": ["/work/.env", "/work/.git"],
+    "readonly_paths": ["/work/config"]
   }
 }
 ```
 
-### Workspace
+### 文件与网络
 
-| 配置 | 含义 |
-|---|---|
-| `ro` | 允许读取文件，禁止写入 |
-| `rw` | 允许读取、创建和修改文件 |
-
-AgentFlow通过Bind Mount将宿主机工作目录挂载到容器内的`/work`。
-
-```text
-Host                                  Container
-─────────────────────────────────────────────────
-workspace/                            /work/
-├── src/                 ────────►    ├── src/
-├── config/                           ├── config/
-├── output/                           ├── output/
-├── .env                              ├── .env
-└── .git/                             └── .git/
-```
-
-Workspace的整体权限可以配合路径保护规则使用，实现更细粒度的访问控制。
-
-### Network
-
-| 配置 | 含义 |
-|---|---|
-| `isolated` | 创建独立的Network Namespace |
-| `host` | 共享宿主机Network Namespace |
-
-默认使用`isolated`模式。
-
-在独立网络命名空间中运行时，容器拥有独立的网络协议栈、网络接口和路由表。当前实现不为其额外配置外部网络连接。
-
-### Resources
-
-| 字段 | 类型 | 单位 | 说明 |
-|---|---|---|---|
-| `cpu_millis` | int64 | mCPU | CPU配额 |
-| `memory_mb` | int64 | MiB | 内存上限 |
-| `pids_limit` | int64 | 个 | 任务数量上限 |
-
-资源配置为0时，保留对应的原始OCI资源配置。
-
-#### CPU限制
-
-CPU配额使用毫核表示。
-
-| CPU配置 | 对应计算能力 |
-|---|---|
-| 100 | 0.1核 |
-| 200 | 0.2核 |
-| 500 | 0.5核 |
-| 1000 | 1核 |
-| 2000 | 2核 |
-
-AgentFlow使用100000微秒作为CPU调度周期。
-
-```text
-Period = 100000μs
-
-Quota = CPU Millis × Period / 1000
-```
-
-当`cpu_millis`设置为200时，生成的OCI配置如下。
-
-```json
-{
-  "cpu": {
-    "period": 100000,
-    "quota": 20000
-  }
-}
-```
-
-对应的Cgroup v2配置如下。
-
-```text
-cpu.max
-
-20000 100000
-```
-
-该Cgroup中的所有任务在每100毫秒周期内共享20毫秒的CPU执行时间。配额耗尽后，内核对其进行节流，等待下一周期恢复配额。
-
-#### 内存限制
-
-```json
-{
-  "memory_mb": 128
-}
-```
-
-对应的OCI配置如下。
-
-```json
-{
-  "memory": {
-    "limit": 134217728
-  }
-}
-```
-
-通过Cgroup v2的`memory.max`限制内存使用，并通过`memory.events`监控OOM事件。
-
-#### PIDs限制
-
-```json
-{
-  "pids_limit": 32
-}
-```
-
-对应的OCI配置如下。
-
-```json
-{
-  "pids": {
-    "limit": 32
-  }
-}
-```
-
-通过`pids.max`限制Cgroup中的任务数量，包括进程和线程。
-
-达到上限后，新的任务创建请求可能返回`EAGAIN`，已有任务仍可继续运行。
-
-### Security
-
-安全策略由默认安全规则和用户自定义规则组成。
-
-AgentFlow在生成OCI配置时统一合并规则并去除重复项。
-
-#### 默认安全规则
-
-| 安全机制 | 默认行为 |
-|---|---|
-| Rootfs | 只读 |
-| Capabilities | 清空全部能力集合 |
-| NoNewPrivileges | 启用 |
-| Seccomp | 启用默认系统调用过滤 |
-| MaskedPaths | 遮蔽敏感系统路径 |
-| ReadonlyPaths | 限制敏感系统路径写入 |
-
-#### Seccomp
-
-AgentFlow使用Seccomp过滤系统调用，默认采用允许执行、指定调用拒绝的策略。
-
-默认禁止以下系统调用。
-
-| 系统调用 | 功能 |
-|---|---|
-| `mount` | 挂载文件系统 |
-| `umount2` | 卸载文件系统 |
-| `pivot_root` | 切换根文件系统 |
-| `ptrace` | 跟踪和控制其他进程 |
-| `bpf` | 操作内核BPF对象 |
-
-用户可以通过`deny_syscalls`追加过滤规则。
-
-```json
-{
-  "security": {
-    "deny_syscalls": [
-      "mkdir",
-      "mkdirat"
-    ]
-  }
-}
-```
-
-命中禁止规则的系统调用将返回`EPERM`。
-
-对应的OCI Seccomp规则使用以下配置。
-
-```json
-{
-  "defaultAction": "SCMP_ACT_ALLOW",
-  "syscalls": [
-    {
-      "names": [
-        "mount",
-        "umount2",
-        "pivot_root",
-        "ptrace",
-        "bpf",
-        "mkdir",
-        "mkdirat"
-      ],
-      "action": "SCMP_ACT_ERRNO",
-      "errnoRet": 1
-    }
-  ]
-}
-```
-
-#### MaskedPaths
-
-用于遮蔽容器内指定路径的原始内容。
-
-```json
-{
-  "security": {
-    "masked_paths": [
-      "/work/.env",
-      "/work/.git"
-    ]
-  }
-}
-```
-
-适用于保护环境变量文件、Git元数据等敏感内容。
-
-#### ReadonlyPaths
-
-用于限制指定目录或文件的写入权限。
-
-```json
-{
-  "security": {
-    "readonly_paths": [
-      "/work/config"
-    ]
-  }
-}
-```
-
-即使Workspace整体为读写模式，指定路径仍然保持只读。
-
-#### 路径权限示例
-
-当Workspace设置为`rw`，并应用上述路径保护规则时，各目录的访问权限如下。
-
-| 路径 | 读取原始内容 | 写入 |
+| 字段 | 可选值 | 行为 |
 |---|---|---|
-| `/work/src` | 允许 | 允许 |
-| `/work/output` | 允许 | 允许 |
-| `/work/config` | 允许 | 禁止 |
-| `/work/.env` | 遮蔽 | 无法修改原文件 |
-| `/work/.git` | 遮蔽 | 无法修改原目录内容 |
+| `workspace_mode` | `ro` | 只读挂载工作目录 |
+| `workspace_mode` | `rw` | 允许在宿主机权限范围内创建、修改和删除文件 |
+| `network` | `isolated`（默认） | 创建独立网络命名空间，当前不额外配置外部网络连接 |
+| `network` | `host` | 共享宿主机网络命名空间，可通过回环地址访问宿主机本地服务 |
+
+在WSL2中，`host`指运行AgentFlow的Linux环境。可以使用[网络集成测试](test/runtime_test.py)检查两种模式下的网络命名空间和HTTP访问行为。
+
+### 资源配置
+
+| `resources`字段 | 单位 | 含义 |
+|---|---|---|
+| `cpu_millis` | mCPU | 1000表示一个逻辑核心的配额，非零配置最小为10 |
+| `memory_mb` | MiB | Cgroup内存上限 |
+| `pids_limit` | 个 | Cgroup中的任务数量上限，包括进程和线程 |
+| `sampling_mode` | — | `periodic`或`final`，默认`periodic` |
+
+三个数值字段省略或为0时，保留原始OCI配置中的相应设置。
+
+AgentFlow使用100000微秒的CPU周期。示例中的200mCPU对应`cpu.max`的`20000 100000`，表示同一Cgroup中的任务每100ms共享20ms的CPU时间。128MiB对应`memory.max`的134217728字节，32对应`pids.max`的任务上限。
+
+### 安全策略
+
+`prepare`设置只读根文件系统，清空进程的Capabilities并启用NoNewPrivileges。挂载到`/work`的Workspace可以单独设置为读写模式。
+
+| `security`字段 | 默认规则 | 作用 |
+|---|---|---|
+| `deny_syscalls` | `mount`、`umount2`、`pivot_root`、`ptrace`、`bpf` | 通过Seccomp拒绝指定系统调用，返回`EPERM` |
+| `masked_paths` | `/proc/kcore`、`/proc/keys`、`/sys/firmware` | 遮蔽指定文件或目录的原始内容 |
+| `readonly_paths` | `/proc/sys`、`/proc/sysrq-trigger` | 允许读取，限制写入 |
+
+自定义规则与默认规则合并并去重。路径使用容器内的绝对路径，保留原始OCI配置中的路径保护规则。若基础配置已包含独立的Seccomp配置，`prepare`会报告冲突。
+
+示例中的`mkdir`和`mkdirat`属于额外限制。如果构建工具需要创建目录，可以移除这两个自定义条目。更多设计说明见[安全策略](doc/design/SecurityPolicy.md)。
+
+<a id="monitoring"></a>
 
 ## 资源监控
 
-AgentFlow通过容器初始进程的PID定位所属Cgroup，并使用独立Goroutine采集资源统计信息。
+AgentFlow在容器创建后、用户程序启动前，通过初始进程的宿主机PID读取`/proc/<pid>/cgroup`，定位对应的Cgroup v2目录。
 
-```text
-Container PID
-      │
-      ▼
-/proc/<pid>/cgroup
-      │
-      ▼
-/sys/fs/cgroup/<path>
-      │
-      ├── cpu.stat
-      ├── memory.peak
-      ├── memory.events
-      └── pids.events
-```
+| 采样模式 | 采集过程 | 适用场景 |
+|---|---|---|
+| `periodic`（默认） | 启动时采样一次，每100ms采样，监控结束时再读一次。返回最近一次成功的快照 | 需要在退出采样失败时保留已有统计 |
+| `final` | 任务结束后、清理容器前同步读取一次 | 希望减少运行期间文件读取的任务 |
 
-当前资源监控使用100ms周期采样，并在任务结束时尝试进行最后一次采样。
+`prepare`将采样模式写入OCI注解`dev.agentflow.sampling-mode`。已有Bundle中的显式设置继续生效。缺少注解时使用默认模式。
 
-### 监控指标
+容器退出后，systemd可能在资源读取完成前回收对应的Cgroup。此时`final`模式可能返回`"resources": null`。`periodic`模式可以保留较早的快照，但可能遗漏最后一次成功采样之后发生的事件。
+
+### 资源指标
 
 | JSON字段 | 数据来源 | 含义 |
 |---|---|---|
-| `cpu_usage_usec` | `cpu.stat` | CPU累计使用时间，单位为微秒 |
-| `cpu_throttled_usec` | `cpu.stat` | CPU累计节流时间，单位为微秒 |
-| `memory_peak_bytes` | `memory.peak` | 内存使用峰值，单位为字节 |
-| `oom_kills` | `memory.events` | OOM Kill次数 |
-| `pids_limit_hits` | `pids.events` | PIDs上限触发次数 |
+| `cpu_usage_usec` | `cpu.stat` → `usage_usec` | 累计CPU使用时间，单位为微秒 |
+| `cpu_throttled_usec` | `cpu.stat` → `throttled_usec` | 累计CPU节流时间，单位为微秒 |
+| `memory_peak_bytes` | `memory.peak` | 内存峰值，单位为字节 |
+| `oom_kills` | `memory.events` → `oom_kill` | Cgroup中的OOM Kill次数 |
+| `pids_limit_hits` | `pids.events` → `max` | 任务数量限制触发次数 |
+| `sample_stage` | AgentFlow | 最后一次成功采样的阶段 |
 
-示例结果如下。
+`sampling_mode`表示选择的策略，`resources.sample_stage`表示返回的快照来自哪个阶段。`initial`表示初始采样，`periodic`表示周期采样，`on_stop`表示结束采样。两种模式都可能返回`on_stop`。
 
-```json
-{
-  "resources": {
-    "cpu_usage_usec": 1021696,
-    "cpu_throttled_usec": 4049278,
-    "memory_peak_bytes": 5218304,
-    "oom_kills": 0,
-    "pids_limit_hits": 0
-  }
-}
-```
-
-资源指标可以帮助调用方判断任务运行期间是否出现CPU节流、内存不足或任务数量超限等情况。
+<a id="results"></a>
 
 ## 执行结果
 
-AgentFlow使用结构化JSON返回执行信息，便于上层程序解析和处理。
+调用方可以先读取`status`决定任务流程，再根据`failure_reason`、`signal`和资源事件分析失败原因。
 
 ### 正常执行
 
 ```json
 {
-  "cancelled": false,
+  "status": "success",
   "cli_exit_code": 0,
+  "workload_exit_code": 0,
+  "workload_started": true,
+  "timed_out": false,
+  "cancelled": false,
+  "sampling_mode": "periodic",
   "resources": {
-    "cpu_usage_usec": 17217,
+    "cpu_usage_usec": 11395,
     "cpu_throttled_usec": 0,
-    "memory_peak_bytes": 4706304,
+    "memory_peak_bytes": 5185536,
     "oom_kills": 0,
-    "pids_limit_hits": 0
+    "pids_limit_hits": 0,
+    "sample_stage": "on_stop"
   },
-  "stderr": "",
-  "stderr_truncated": false,
   "stdout": "hello AgentFlow\n",
-  "stdout_truncated": false,
-  "timed_out": false,
-  "workload_started": true
-}
-```
-
-### 内存超限
-
-```json
-{
-  "cancelled": false,
-  "cli_exit_code": 137,
-  "resources": {
-    "cpu_usage_usec": 63082,
-    "cpu_throttled_usec": 0,
-    "memory_peak_bytes": 134217728,
-    "oom_kills": 1,
-    "pids_limit_hits": 0
-  },
-  "stderr": "Killed\n",
-  "stderr_truncated": false,
-  "stdout": "allocating memory\nmemory worker exit code: 137\n",
-  "stdout_truncated": false,
-  "timed_out": false,
-  "workload_started": true
-}
-```
-
-### 执行超时
-
-```json
-{
-  "cancelled": false,
-  "cli_exit_code": 124,
-  "resources": {
-    "cpu_usage_usec": 7132,
-    "cpu_throttled_usec": 0,
-    "memory_peak_bytes": 4661248,
-    "oom_kills": 0,
-    "pids_limit_hits": 0
-  },
   "stderr": "",
-  "stderr_truncated": false,
-  "stdout": "",
   "stdout_truncated": false,
-  "timed_out": true,
-  "workload_started": true
-}
-```
-
-### 字段说明
-
-| 字段 | 类型 | 含义 |
-|---|---|---|
-| `cli_exit_code` | int | AgentFlow退出码 |
-| `workload_started` | bool | 是否检测到容器初始进程PID文件 |
-| `timed_out` | bool | 是否执行超时 |
-| `cancelled` | bool | 是否被主动取消 |
-| `stdout` | string | 标准输出 |
-| `stderr` | string | 标准错误 |
-| `stdout_truncated` | bool | 标准输出是否被截断 |
-| `stderr_truncated` | bool | 标准错误是否被截断 |
-| `resources` | object/null | 资源统计信息 |
-| `cleanup_error` | string | 清理失败时的错误信息 |
-
-## 退出码
-
-AgentFlow通过`internal/exitcode`统一管理CLI退出码。
-
-| 退出码 | 含义 |
-|---|---|
-| 0 | 执行成功 |
-| 1 | 一般执行失败 |
-| 2 | CLI参数错误 |
-| 124 | 执行超时 |
-| 125 | 运行时初始化、容器启动或清理失败 |
-| 130 | 用户主动中断 |
-| 其他 | 容器任务返回的退出码 |
-
-容器任务自身也可能返回相同的退出码，调用方可以结合`timed_out`、`cancelled`、`workload_started`和资源统计信息判断具体原因。
-
-## 生命周期管理
-
-### 独立运行状态
-
-每次执行任务时，AgentFlow都会创建独立的临时状态目录，并使用目录名称作为容器ID。
-
-```text
-/tmp/
-├── agentflow-runc-123456/
-│   └── init.pid
-├── agentflow-runc-234567/
-│   └── init.pid
-└── agentflow-runc-345678/
-    └── init.pid
-```
-
-不同任务使用独立的runc状态目录，避免容器ID和运行状态之间发生冲突。
-
-### 超时控制
-
-通过Go Context管理任务的执行时间。
-
-```go
-ctx, cancel := context.WithTimeout(signalCtx, timeout)
-```
-
-当任务超过指定时间后，AgentFlow终止runc执行流程，并进入容器清理阶段。
-
-### 主动取消
-
-通过`signal.NotifyContext`监听中断信号。
-
-用户可以使用`Ctrl+C`取消正在执行的任务。
-
-### 容器清理
-
-任务正常结束、执行失败、超时或被取消后，AgentFlow统一执行容器清理流程。
-
-```text
-Task Finished
-      │
-      ▼
-Stop Resource Monitor
-      │
-      ▼
-runc delete --force
-      │
-      ▼
-Remove PID File
-      │
-      ▼
-Remove Runtime State
-```
-
-清理过程使用独立的Context和超时时间，避免任务Context取消后清理操作无法继续执行。
-
-清理失败时，执行结果中会包含`cleanup_error`。
-
-## 输出控制
-
-AgentFlow通过自定义`CappedOutput`实现`io.Writer`接口，分别捕获任务的标准输出和标准错误。
-
-| 输出类型 | 缓冲区上限 |
-|---|---|
-| stdout | 64KiB |
-| stderr | 64KiB |
-
-当输出超过缓冲区上限时，AgentFlow保留前64KiB内容，继续接收并丢弃超出部分，同时设置相应的截断标记。
-
-```json
-{
-  "stdout_truncated": true,
   "stderr_truncated": false
 }
 ```
 
-该机制用于控制输出缓冲区的内存占用，避免任务持续输出大量数据导致运行时内存不断增长。
+### 典型场景
+
+| 场景 | `status` | `failure_reason` | CLI退出码 | 任务退出码 |
+|---|---|---|---:|---:|
+| 正常完成 | `success` | — | 0 | 0 |
+| 程序执行`exit 9` | `failed` | `nonzero_exit` | 9 | 9 |
+| 进程被SIGTERM终止 | `failed` | `signal` | 143 | 143 |
+| 初始进程收到SIGKILL且Cgroup记录了OOM Kill | `failed` | `possible_oom` | 137 | 137 |
+| 执行超时，进程被SIGKILL终止 | `timed_out` | `timeout` | 124 | 137 |
+| 用户取消，进程被SIGKILL终止 | `cancelled` | `cancelled` | 130 | 137 |
+| 容器启动失败 | `runtime_error` | `startup_error` | 125 | `null` |
+| 运行时等待失败，未获得退出状态 | `runtime_error` | `execution_error` | 125 | `null` |
+| 任务成功但清理失败 | `runtime_error` | `cleanup_error` | 125 | 0 |
+
+**如何判断退出码137？** 如果初始进程被SIGKILL终止，结果中会出现`"signal": "SIGKILL"`。如果内存申请子进程被杀，外层Shell读取其退出码后主动执行`exit 137`，AgentFlow会记录`nonzero_exit`。这两种情况都要结合`oom_kills`判断，单凭137无法确定OOM。
+
+### 字段说明
+
+| 字段 | 含义 |
+|---|---|
+| `status` | 整体执行状态 |
+| `failure_reason` | 失败、取消或超时的原因，成功时省略 |
+| `cli_exit_code` | AgentFlow返回给调用方的退出码 |
+| `workload_exit_code` | 容器初始进程的退出码。由信号终止时为128加信号编号，未取得退出状态时为`null` |
+| `signal` | 进程被信号终止时的信号名 |
+| `workload_started` | `runc start`是否成功 |
+| `timed_out` / `cancelled` | 是否触发超时或主动取消 |
+| `stdout` / `stderr` | 分别捕获的标准输出和标准错误 |
+| `stdout_truncated` / `stderr_truncated` | 对应输出是否超过缓冲区限制 |
+| `sampling_mode` | 本次任务使用的采样模式 |
+| `resources` | 资源快照，没有可用数据时为`null` |
+| `resource_error` | 获取Cgroup路径或执行最终采样时报告的错误 |
+| `cleanup_error` | 容器或运行状态清理失败时的错误信息 |
+
+### CLI退出码
+
+AgentFlow使用`0`表示成功、`1`表示一般失败、`2`表示参数错误、`124`表示超时、`125`表示运行时错误、`130`表示主动取消。任务自行退出时，CLI通常透传任务退出码。
+
+参数解析或运行时初始化失败时，CLI可能仅向stderr输出错误。程序调用AgentFlow时，应检查stdout是否包含JSON，再解析结果。
+
+<a id="runtime"></a>
+
+## 运行原理
+
+```mermaid
+flowchart TD
+    A["原始OCI配置 + Workspace + Policy"] --> B["agentflow prepare"]
+    B --> C["OCI Bundle"]
+    C --> D["agentflow run"]
+    D --> E["启用Subreaper，建立输出管道"]
+    E --> F["runc create"]
+    F --> G["获取PID和Cgroup路径"]
+    G --> H["runc start"]
+    H --> I["等待任务结束"]
+    I -->|正常退出| J["wait4回收进程"]
+    I -->|超时或取消| K["runc kill"]
+    K --> J
+    J --> L["汇总资源统计"]
+    L --> M["runc delete --force"]
+    M --> N["等待管道读取完成，输出JSON"]
+```
+
+### 进程管理
+
+- **创建** 每次执行创建独立的临时状态目录，并使用目录名作为容器ID。`runc create`完成后，初始进程已存在，用户命令尚未执行。
+- **等待** AgentFlow启用Subreaper收养容器初始进程，通过`wait4`读取退出状态。任务结束后，调用方能区分程序主动退出和被信号终止。
+- **超时与取消** Go Context管理执行时限和Ctrl+C通知。等待期间触发取消时，AgentFlow调用`runc kill`终止容器并等待进程回收。
+- **清理** 使用独立Context执行`runc delete --force`，随后删除PID文件和临时状态目录。清理失败时保留已经获取的任务结果。
+
+### 输出管道
+
+AgentFlow在容器创建前分别为stdout和stderr建立匿名管道。创建完成后关闭自身持有的写端，两个Goroutine通过`io.Copy`持续读取容器输出，写入各自的`CappedOutput`。
+
+每路保留前64KiB。超过上限后继续读取并丢弃多余字节，避免容器因管道写满而阻塞。任务结束后，AgentFlow等待输出复制完成再读取缓冲区并编码JSON。
 
 ## 项目结构
 
 ```text
 AgentFlow/
-├── main.go                     # CLI入口
-├── go.mod                      # Go模块配置
-├── policy.json                 # 示例执行策略
-├── README.md                   # 项目说明
-│
+├── main.go                         # CLI入口
+├── go.mod
+├── go.sum
+├── policy.json                     # 示例策略
+├── README.md
 ├── internal/
-│   ├── exitcode/
-│   │   └── exitcode.go         # 统一退出码
-│   │
-│   ├── policy/
-│   │   ├── policy.go           # 策略解析与校验
-│   │   └── security.go         # 默认安全策略与规则合并
-│   │
-│   ├── oci/
-│   │   ├── prepare.go          # OCI配置生成入口
-│   │   ├── workspace.go        # Workspace挂载
-│   │   ├── network.go          # 网络隔离
-│   │   ├── resources.go        # 资源限制
-│   │   ├── security.go         # 基础安全配置
-│   │   ├── seccomp.go          # 系统调用过滤
-│   │   └── paths.go            # 路径保护
-│   │
+│   ├── exitcode/                   # CLI退出码
+│   ├── policy/                     # 策略解析与默认安全规则
+│   ├── oci/                        # Workspace、网络、资源和安全配置
 │   └── runner/
-│       ├── run.go              # 容器执行与生命周期管理
-│       ├── exit.go             # 退出状态解析
-│       ├── stats.go            # 资源统计
-│       └── ...                 # 输出缓冲区等实现
-│
-├── tests/
-│   ├── run_all.sh              # 统一测试入口
-│   ├── cli_test.py             # CLI测试
-│   └── runtime_test.py         # 运行时集成测试
-│
-├── script/
-│   ├── v0.1/                   # 基础运行时实验
-│   ├── v0.2/                   # 资源控制实验
-│   └── v0.3/                   # 安全策略实验
-│
+│       ├── run.go                  # 任务执行流程
+│       ├── container.go            # 容器生命周期
+│       ├── reaper_linux.go         # 进程收养与回收
+│       ├── reaper_linux_test.go    # Subreaper测试
+│       ├── output.go               # 输出缓冲区
+│       ├── output_pipe.go          # 管道管理
+│       ├── stats.go                # 资源采样
+│       ├── exit.go                 # 退出码解析
+│       └── status.go               # 状态与失败原因
+├── test/
+│   ├── run_all.sh                  # 集成测试入口
+│   ├── cli_test.py                 # 参数和清理异常
+│   ├── runtime_test.py             # 运行时与网络隔离
+│   ├── smoke.py                    # 基础任务与退出状态
+│   ├── resources_test.sh           # 资源限制
+│   ├── security_test.sh            # 基础安全策略
+│   ├── seccomp_test.sh             # 系统调用过滤
+│   └── paths_test.sh               # 路径保护
 └── doc/
-    ├── ChangeLog.md            # 版本更新记录
-    └── RoadMap.md              # 项目开发计划
+    ├── ChangeLog.md                # 版本更新记录
+    ├── RoadMap.md                  # 开发路线
+    └── design/                     # 技术设计
 ```
+
+<a id="tests"></a>
 
 ## 测试
 
-### 编译检查
+在项目根目录执行静态检查和Go测试。
+
+```bash
+go vet ./...
+go test ./...
+```
+
+运行完整集成测试。入口脚本会重新编译`agentflow`。
+
+```bash
+bash test/run_all.sh
+```
+
+也可以单独运行某组测试。Python测试使用项目根目录中的`agentflow`二进制文件，修改Go代码后请先重新编译。
 
 ```bash
 go build -o agentflow .
-
-go vet ./...
+python3 test/cli_test.py
+python3 test/runtime_test.py
+bash test/resources_test.sh
+bash test/security_test.sh
+bash test/seccomp_test.sh
+bash test/paths_test.sh
 ```
 
-### 运行集成测试
-
-```bash
-bash tests/run_all.sh
-```
-
-### 测试内容
-
-| 测试类别 | 验证内容 |
+| 测试组 | 主要检查项 |
 |---|---|
-| CLI | 参数解析、帮助信息、错误码 |
-| 基础执行 | 正常退出、非零退出、启动失败 |
-| 生命周期 | 执行超时、容器清理、清理失败 |
-| 网络隔离 | Network Namespace与HTTP访问 |
-| CPU限制 | CPU配额与节流统计 |
-| 内存限制 | 内存上限与OOM Kill |
-| PIDs限制 | 任务创建限制与事件统计 |
-| 安全配置 | Capabilities、NoNewPrivileges、只读Rootfs |
-| Seccomp | 系统调用过滤与规则合并 |
-| 路径保护 | 文件遮蔽、目录遮蔽和只读路径 |
-
-## 实验结果
-
-以下数据来自WSL2环境下的实际运行实验。
-
-### 网络隔离
-
-宿主机在`127.0.0.1:8765`启动HTTP服务，容器通过BusyBox wget访问该服务。
-
-| 运行环境 | Network Namespace | HTTP访问 |
-|---|---|---|
-| WSL宿主机 | `4026531833` | 成功 |
-| Host模式 | `4026531833` | 成功 |
-| Isolated模式 | `4026532227` | 连接被拒绝 |
-
-### 资源限制
-
-| 测试项目 | 配置 | 实验结果 |
-|---|---|---|
-| CPU | 200mCPU | 运行5秒，累计使用CPU约1.022秒 |
-| CPU节流 | 200mCPU | 累计节流约4.049秒 |
-| 内存 | 128MiB | 内存峰值128MiB |
-| OOM | 超额申请内存 | 触发1次OOM Kill |
-| PIDs | 32 | 触发1次任务数量限制 |
-| Timeout | 2秒 | 超时终止并返回124 |
-
-### Seccomp
-
-在自定义策略中禁止`mkdir`和`mkdirat`系统调用。
-
-| 操作 | 未禁止目录创建 | 禁止目录创建 |
-|---|---|---|
-| 读取文件 | 成功 | 成功 |
-| 创建普通文件 | 成功 | 成功 |
-| 创建目录 | 成功 | EPERM |
-
-### 路径保护
-
-在读写Workspace中应用MaskedPaths和ReadonlyPaths。
-
-| 操作 | 默认Workspace | 启用路径保护 |
-|---|---|---|
-| 读取`.env`原始内容 | 成功 | 已遮蔽 |
-| 读取`.git`原始内容 | 成功 | 已遮蔽 |
-| 读取配置文件 | 成功 | 成功 |
-| 修改配置文件 | 成功 | EROFS |
-| 创建配置文件 | 成功 | EROFS |
-| 修改源码 | 成功 | 成功 |
-| 写入输出目录 | 成功 | 成功 |
-
-## 设计特点
-
-### 声明式策略管理
-
-将文件访问权限、网络模式、资源配额和安全规则集中到策略文件中管理。
-
-调用方可以为不同类型的Agent任务配置不同的执行权限，无需直接修改复杂的OCI配置。
-
-### 策略与运行时分离
-
-策略解析、OCI配置生成和容器执行分别由独立模块负责。
-
-```text
-Policy → OCI Config → Runtime
-```
-
-各模块通过明确的数据结构和配置文件进行交互，降低安全策略与底层运行时之间的耦合。
-
-### 任务级资源观测
-
-每次任务执行都对应独立的容器和Cgroup。
-
-AgentFlow将资源使用情况与执行结果关联，使调用方能够区分程序执行失败、执行超时、资源耗尽等情况。
-
-### 多层权限控制
-
-AgentFlow组合使用多种Linux内核机制控制任务的执行权限。
-
-| 控制层 | 实现机制 |
-|---|---|
-| 资源可见性 | Namespace |
-| 资源使用量 | Cgroup v2 |
-| 文件访问 | Bind Mount、MaskedPaths、ReadonlyPaths |
-| 系统调用 | Seccomp |
-| 进程特权 | Capabilities、NoNewPrivileges |
-| 执行时间 | Context |
-| 输出大小 | CappedOutput |
-
-当前实现采用共享宿主机内核的容器隔离模型，使用可信OCI基础配置和Rootfs。安全策略在`prepare`阶段应用。
+| CLI | 帮助信息、非法参数、清理失败时保留任务结果 |
+| 运行时 | 正常退出、非零退出、启动失败、超时、网络命名空间与HTTP访问 |
+| 资源限制 | CPU节流、内存峰值、OOM Kill、PIDs限制及超时采样 |
+| 安全策略 | Capabilities、NoNewPrivileges、只读根文件系统、Seccomp及路径权限 |
 
 ## 项目文档
 
-| 文档 | 内容 |
-|---|---|
-| [ChangeLog](doc/ChangeLog.md) | 版本更新记录 |
-| [RoadMap](doc/RoadMap.md) | 项目规划与开发路线 |
+- [ChangeLog](doc/ChangeLog.md)记录各版本的功能与实现变化。
+- [RoadMap](doc/RoadMap.md)列出后续开发计划和待解决问题。
+- [Security Policy](doc/design/SecurityPolicy.md)介绍安全策略及其OCI映射。
 
 ## 参考资料
 
@@ -1122,8 +498,7 @@ AgentFlow组合使用多种Linux内核机制控制任务的执行权限。
 - [runc](https://github.com/opencontainers/runc)
 - [Linux Cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 - [Linux Namespaces](https://man7.org/linux/man-pages/man7/namespaces.7.html)
-- [Linux Capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+- [Linux Subreaper](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html)
+- [Linux wait4](https://man7.org/linux/man-pages/man2/wait4.2.html)
 - [Linux Seccomp](https://man7.org/linux/man-pages/man2/seccomp.2.html)
-- [systemd Resource Control](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
-- [Go Context](https://pkg.go.dev/context)
 - [Go os/exec](https://pkg.go.dev/os/exec)

@@ -4,7 +4,9 @@
     "resources": {
         "cpu_millis": 200,
         "memory_mb": 128,
-        "pids_limit": 32
+        "pids_limit": 32,
+
+        "sampling_mode": "periodic"
     },
     "security": {
         "masked_paths": [

@@ -15,7 +15,9 @@ func applyResources(linux map[string]any, cfg policy.Resources) error {
 		return fmt.Errorf("资源限制不能为负数")
 	}
 
-	if cfg == (policy.Resources{}) {
+	if cfg.CPUMillis == 0 &&
+		cfg.MemoryMB == 0 &&
+		cfg.PidsLimit == 0 {
 		return nil
 	}
 
