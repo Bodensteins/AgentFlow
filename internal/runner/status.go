@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"example.com/agentflow/internal/exitcode"
 	"golang.org/x/sys/unix"
 )
 
@@ -52,7 +53,7 @@ func resolveStatus(
 	}
 
 	// 非零退出码
-	if exit.ExitCode() != 0 {
+	if exit.ExitCode() != exitcode.Success {
 		return "failed", "nonzero_exit"
 	}
 

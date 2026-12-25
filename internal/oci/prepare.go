@@ -12,19 +12,45 @@ import (
 const SamplingModeKey = "dev.agentflow.sampling-mode"
 
 // Prepare 根据执行策略生成OCI配置
-func Prepare(configPath, workspace string, cfg policy.Config) error {
-	// 读取OCI配置文件
-	data, err := os.ReadFile(configPath)
+func Prepare(
+	configPath string,
+	workspace string,
+	cfg policy.Config,
+) error {
+	config, err := ReadConfig(configPath)
 	if err != nil {
 		return err
 	}
 
-	// JSON反序列化
-	var config map[string]any
-	if err := json.Unmarshal(data, &config); err != nil {
+	if err := ApplyPolicy(config, workspace, cfg); err != nil {
 		return err
 	}
 
+	return json.NewEncoder(os.Stdout).Encode(config)
+}
+
+// ReadConfig 读取OCI配置文件
+func ReadConfig(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var config map[string]any
+
+	if err := json.Unmarshal(data, &config); err != nil {
+		return nil, err
+	}
+
+	return config, nil
+}
+
+// ApplyPolicy 将AgentFlow执行策略应用到OCI配置
+func ApplyPolicy(
+	config map[string]any,
+	workspace string,
+	cfg policy.Config,
+) error {
 	// 获取Linux配置
 	linux, ok := config["linux"].(map[string]any)
 	if !ok {
@@ -32,7 +58,9 @@ func Prepare(configPath, workspace string, cfg policy.Config) error {
 	}
 
 	// 工作目录挂载
-	if err := applyWorkspace(config, workspace, cfg.WorkspaceMode); err != nil {
+	if err := applyWorkspace(
+		config, workspace, cfg.WorkspaceMode,
+	); err != nil {
 		return err
 	}
 
@@ -51,12 +79,9 @@ func Prepare(configPath, workspace string, cfg policy.Config) error {
 		return err
 	}
 
-	// 写入资源采样模式
-	annotations, ok := config["annotations"].(map[string]any)
-	if !ok {
-		annotations = make(map[string]any)
-		config["annotations"] = annotations
-	}
+	// 资源采样模式
+	annotations := getOrCreateMap(config, "annotations")
+
 	mode := cfg.Resources.SamplingMode
 	if mode == "" {
 		mode = policy.DefaultSamplingMode
@@ -64,7 +89,7 @@ func Prepare(configPath, workspace string, cfg policy.Config) error {
 
 	annotations[SamplingModeKey] = mode
 
-	return json.NewEncoder(os.Stdout).Encode(config)
+	return nil
 }
 
 // ReadSamplingMode 从OCI配置读取资源采样模式
