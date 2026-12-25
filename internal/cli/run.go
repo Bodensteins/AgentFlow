@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"time"
@@ -33,5 +34,11 @@ func runCommand(args []string) int {
 		return exitcode.InvalidArgs
 	}
 
-	return runner.Run(*bundle, *timeout)
+	result, err := runner.Run(
+		context.Background(),
+		*bundle,
+		*timeout,
+	)
+
+	return outputRunResult(result, err)
 }

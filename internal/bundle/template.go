@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -58,7 +59,7 @@ func TemplateDir() (string, error) {
 
 // TemplateRootfs 获取指定模板的Rootfs路径
 func TemplateRootfs(name string) (string, error) {
-	if name != "busybox" && name != "python" {
+	if !slices.Contains(templateNames, name) {
 		return "", fmt.Errorf("不支持的模板类型: %s", name)
 	}
 

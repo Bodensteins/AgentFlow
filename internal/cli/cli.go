@@ -21,6 +21,14 @@ OCI管理：
   agentflow prepare <config.json> <工作目录> --policy <policy.json>
   agentflow run --bundle <目录> [--timeout 2s]
 
+任务管理：
+  agentflow task run --file <task.json> --workspace <目录> [--policy <policy.json>]
+
+task run选项：
+  --file          任务配置文件
+  --workspace     任务共享工作目录
+  --policy        任务执行策略文件
+
 exec选项：
   --workspace     宿主机工作目录
   --template      指定运行环境模板（busybox、python）
@@ -43,6 +51,9 @@ func RunCLI(args []string) int {
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return exitcode.Success
+
+	case "task":
+		return taskCommand(args[2:])
 
 	case "exec":
 		return execCommand(args[2:])

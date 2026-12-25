@@ -1,6 +1,7 @@
 package bundle
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -20,9 +21,9 @@ type ProcessOptions struct {
 }
 
 // generateSpec 生成Rootless OCI基础配置
-func (b *Bundle) generateSpec() error {
-	// runc spec --rootless --bundle "$bundle"
-	cmd := exec.Command(
+func (b *Bundle) generateSpec(ctx context.Context) error {
+	cmd := exec.CommandContext(
+		ctx,
 		"runc",
 		"spec",
 		"--rootless",
@@ -31,6 +32,10 @@ func (b *Bundle) generateSpec() error {
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		return fmt.Errorf(
 			"生成OCI基础配置失败: %w\n%s",
 			err, output,
@@ -124,12 +129,13 @@ func configureMounts(config map[string]any) error {
 
 // BuildConfig 自动生成OCI运行配置
 func (b *Bundle) BuildConfig(
+	ctx context.Context,
 	workspace string,
 	opts ProcessOptions,
 	cfg policy.Config,
 ) error {
 	// 1. 生成Rootless基础配置
-	if err := b.generateSpec(); err != nil {
+	if err := b.generateSpec(ctx); err != nil {
 		return err
 	}
 

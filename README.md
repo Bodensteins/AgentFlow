@@ -1,8 +1,8 @@
 # AgentFlow
 
-AgentFlow是用Go编写的AI Agent沙箱运行时，基于rootless runc执行Shell命令和Python脚本。调用方可以限制文件访问、网络、CPU、内存和执行时间，并通过JSON获取输出、退出状态和资源用量。
+AgentFlow是用Go编写的AI Agent沙箱运行时，基于rootless runc运行Shell命令和Python脚本。`exec`执行单条命令，`task run`按顺序执行多个步骤。每个步骤使用独立容器，通过共享工作目录传递文件。
 
-**v0.5** · Linux / WSL2 · [更新记录](doc/ChangeLog.md) · [开发路线](doc/RoadMap.md) · [安全策略](doc/design/SecurityPolicy.md)
+**v0.6.0** · Linux / WSL2 · [更新记录](doc/ChangeLog.md) · [开发路线](doc/RoadMap.md) · [安全策略](doc/design/SecurityPolicy.md)
 
 ## 快速开始
 
@@ -69,6 +69,36 @@ go build -o agentflow .
 
 每次执行生成独立的OCI配置，根文件系统只读，`/tmp`使用独立的64MiB tmpfs。任务结束后默认清理临时Bundle，保留共享模板和宿主机工作目录。
 
+## 多步骤任务
+
+下面的任务先用BusyBox写入数字，再用上面创建的Python模板读取并计算。两个步骤共用可写的`/work`，各自的`/tmp`互相隔离。
+
+```bash
+demo=$(mktemp -d)
+mkdir "$demo/work"
+echo '{"workspace_mode":"rw","network":"isolated"}' > "$demo/policy.json"
+cat > "$demo/task.json" <<'JSON'
+{
+  "name": "double",
+  "timeout": "15s",
+  "steps": [
+    {"name": "prepare", "args": ["sh", "-c", "echo 100 > input.txt"]},
+    {"name": "compute", "template": "python", "timeout": "5s",
+     "args": ["python3", "-c", "print(2 * int(open('input.txt').read()))"]}
+  ]
+}
+JSON
+
+./agentflow task run --file "$demo/task.json" \
+    --workspace "$demo/work" --policy "$demo/policy.json"
+```
+
+成功时，`steps[1].result.stdout`为`"200\n"`。任务和步骤都需要`name`，同一任务内的步骤名必须唯一。每步用`args`指定命令，可选`template`、`cwd`和`env`。省略模板时使用临时BusyBox环境。
+
+- 任务默认超时30秒，单步默认超时2秒。任一时限耗尽都会停止任务，`timeout_scope`标明`task`或`step`。
+- 所有步骤共用一份策略，CPU、内存和任务数量上限分别应用于每个容器。省略`--policy`时工作目录只读，网络隔离。
+- 步骤失败、超时或取消后，后续步骤标记为`skipped`。已经写入工作目录的文件会保留。
+
 ## 执行策略
 
 通过`--policy`显式加载[示例策略](policy.json)。该文件允许写入工作目录，修改会保留在宿主机上。
@@ -91,7 +121,9 @@ AgentFlow清空进程Capabilities并启用NoNewPrivileges。示例策略还会�
 
 ## 执行结果
 
-`exec`和`run`通过stdout返回JSON。参数解析或初始化失败时，错误信息可能只写入stderr。
+执行结果以JSON写入stdout。参数解析或初始化失败时，错误信息可能只写入stderr。
+
+### 单次执行（`exec`和`run`）
 
 | 字段 | 说明 |
 |---|---|
@@ -105,6 +137,14 @@ AgentFlow清空进程Capabilities并启用NoNewPrivileges。示例策略还会�
 任务自行退出时，CLI透传任务退出码。参数错误返回`2`，超时返回`124`，运行时错误返回`125`，Ctrl+C取消返回`130`。例如，超时后进程被SIGKILL终止时，CLI返回`124`，任务退出码为`137`。
 
 若systemd提前回收Cgroup，`final`可能返回`"resources": null`。`periodic`保留最近一次成功采样的结果。
+
+### 多步骤执行（`task run`）
+
+- `task_id`标识本次执行，`duration_ms`记录总耗时。`steps`按配置顺序列出步骤状态、耗时和执行结果。
+- `total_steps`、`completed_steps`和`skipped_steps`分别统计总数、成功数和跳过数。`failed_step`标明导致任务中止的步骤。
+- `resources.sampled_steps`统计有资源数据的步骤数。CPU用时、节流时间和限制事件按步骤求和，内存取各步骤峰值的最大值。失败步骤也参与统计。
+
+任务成功返回`0`，步骤失败返回`1`，超时返回`124`，取消返回`130`。例如，某一步执行`exit 9`，任务返回`1`，该步骤的`result.workload_exit_code`保留`9`。
 
 ## 使用已有OCI Bundle
 
@@ -122,7 +162,5 @@ AgentFlow清空进程Capabilities并启用NoNewPrivileges。示例策略还会�
 
 ```bash
 go vet ./...
-go test ./...
 bash test/run_all.sh
-python3 test/exec_test.py
 ```

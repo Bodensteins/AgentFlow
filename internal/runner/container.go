@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// 容器类
+// Container 容器类
 type Container struct {
 	ID       string
 	Bundle   string
@@ -47,7 +47,7 @@ func (c *Container) command(
 	)
 }
 
-// 创建新的容器配置
+// NewContainer 创建新的容器配置
 func NewContainer(bundle string) (*Container, error) {
 	// 创建容器临时状态目录
 	stateDir, err := os.MkdirTemp("", "agentflow-runc-")
@@ -133,7 +133,7 @@ func (c *Container) Start(ctx context.Context) error {
 	return nil
 }
 
-// 强制结束容器
+// Kill 强制结束容器
 func (c *Container) Kill() error {
 	ctx, cancel := context.WithTimeout(
 		context.Background(),
@@ -182,7 +182,17 @@ func (c *Container) Wait(
 		}
 
 		// 等待进程完成回收
-		<-c.exited
+		reapCtx, cancel := context.WithTimeout(
+			context.Background(),
+			5*time.Second,
+		)
+		defer cancel()
+
+		if err := c.waitForExit(reapCtx); err != nil {
+			return ProcessExit{}, fmt.Errorf(
+				"终止后进程回收异常: %v", err,
+			)
+		}
 
 		if c.result.err != nil {
 			return ProcessExit{}, c.result.err
@@ -224,7 +234,9 @@ func (c *Container) Cleanup() error {
 
 	// 确保已创建的容器进程完成回收
 	if c.exited != nil {
-		<-c.exited
+		if err := c.waitForExit(ctx); err != nil {
+			return err
+		}
 	}
 
 	if err := os.Remove(c.PIDFile); err != nil && !os.IsNotExist(err) {
@@ -236,4 +248,14 @@ func (c *Container) Cleanup() error {
 	}
 
 	return nil
+}
+
+// waitForExit 等待容器进程完成回收
+func (c *Container) waitForExit(ctx context.Context) error {
+	select {
+	case <-c.exited:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("等待容器进程回收失败: %w", ctx.Err())
+	}
 }

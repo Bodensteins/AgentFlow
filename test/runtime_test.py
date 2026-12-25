@@ -1,13 +1,30 @@
-"""使用临时Bundle运行Smoke测试，并验证Host与Isolated网络模式。"""
-import json
+"""验证容器生命周期、退出状态和网络隔离。"""
 import os
-import shutil
-import subprocess
-import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+
+from common import BUSYBOX, FAILURE, RUNTIME_ERROR, SUCCESS, TIMEOUT, Bundle
+
+
+def check_lifecycle(box):
+    box.prepare()
+    cases = [
+        ([BUSYBOX, "echo", "hello"], SUCCESS, SUCCESS, "success", None),
+        ([BUSYBOX, "sh", "-c", "exit 9"], 9, 9, "failed", "nonzero_exit"),
+        (["/missing-binary"], RUNTIME_ERROR, None, "runtime_error", "startup_error"),
+        ([BUSYBOX, "sleep", "60"], TIMEOUT, 137, "timed_out", "timeout"),
+    ]
+    for args, code, workload, status, reason in cases:
+        result = box.run(*args, timeout="2s" if code == TIMEOUT else "5s",
+                         expected=code, started=workload is not None)
+        assert result["status"] == status and result.get("failure_reason") == reason, result
+        assert result["workload_exit_code"] == workload, result
+        if code == SUCCESS:
+            assert result["stdout"] == "hello\n", result
+        if code == TIMEOUT:
+            assert result["signal"] == "SIGKILL", result
+        print(f"[PASS] {reason or status}")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -17,71 +34,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"agentflow-network-ok\n")
 
 
-def prepare(lab, mode):
-    bundle = lab / mode
-    (bundle / "rootfs/bin").mkdir(parents=True)
-    shutil.copy2("/bin/busybox", bundle / "rootfs/bin/busybox")
-    subprocess.run(["runc", "spec", "--rootless", "--bundle", bundle], check=True)
-    policy = lab / f"{mode}.json"
-    policy.write_text(json.dumps({"workspace_mode": "ro", "network": mode}))
-    config = bundle / "config.json"
-    proc = subprocess.run(
-        ["./agentflow", "prepare", config, lab / "work", "--policy", policy],
-        check=True, text=True, stdout=subprocess.PIPE,
-    )
-    spec = json.loads(proc.stdout)
-    spec["process"]["terminal"] = False
-    config.write_text(json.dumps(spec))
-    return bundle
-
-
-def check_network(lab, bundle, port):
-    config = bundle / "config.json"
-    spec = json.loads(config.read_text())
-    spec["process"]["args"] = [
-        "/bin/busybox", "sh", "-ec",
-        "/bin/busybox readlink /proc/self/ns/net\n"
-        f"exec /bin/busybox wget -Y off -O - http://127.0.0.1:{port}/",
-    ]
-    config.write_text(json.dumps(spec))
-    proc = subprocess.run(
-        ["./agentflow", "run", "--bundle", bundle, "--timeout", "5s"],
-        capture_output=True, text=True, timeout=25,
-        env=dict(os.environ, TMPDIR=str(lab / "runs")),
-    )
-    assert proc.stdout, proc.stderr
-    result = json.loads(proc.stdout)
-    assert result["workload_started"] and not result["timed_out"], result
-    assert not result["cancelled"] and "cleanup_error" not in result, result
-    assert result["cli_exit_code"] == proc.returncode, result
-    ns, _, body = result["stdout"].partition("\n")
-    assert ns.startswith("net:["), result
+def check_network(box, port):
+    script = ("/bin/busybox readlink /proc/self/ns/net\n"
+              f"exec /bin/busybox wget -Y off -O - http://127.0.0.1:{port}/")
     host_ns = os.readlink("/proc/self/ns/net")
-    if bundle.name == "host":
-        assert ns == host_ns and proc.returncode == 0, result
-        assert body == "agentflow-network-ok\n", result
-    else:
-        assert ns != host_ns and proc.returncode == 1, result
-        assert not body and "can't connect" in result["stderr"], result
-    assert not list((lab / "runs").iterdir()), "存在运行状态残留"
-    print(f"[PASS] 网络模式 {bundle.name}")
+    for mode, code in (("host", SUCCESS), ("isolated", FAILURE)):
+        box.prepare(network=mode)
+        result = box.run(BUSYBOX, "sh", "-ec", script, expected=code)
+        ns, _, body = result["stdout"].partition("\n")
+        assert ns.startswith("net:["), result
+        if mode == "host":
+            assert ns == host_ns and body == "agentflow-network-ok\n", result
+        else:
+            assert ns != host_ns and not body and "can't connect" in result["stderr"], result
+        print(f"[PASS] 网络模式 {mode}")
 
 
-with TemporaryDirectory(prefix="agentflow-runtime-") as tmp:
-    lab = Path(tmp)
-    (lab / "work").mkdir()
-    (lab / "runs").mkdir()
-    isolated = prepare(lab, "isolated")
-    subprocess.run([sys.executable, "test/smoke.py", isolated], check=True)
-    host = prepare(lab, "host")
-
-    # 使用本地随机端口，测试结束后自动关闭服务。
+with TemporaryDirectory(prefix="agentflow-runtime-") as lab:
+    box = Bundle(lab)
+    check_lifecycle(box)
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for bundle in (host, isolated):
-                check_network(lab, bundle, server.server_port)
+            check_network(box, server.server_port)
         finally:
             server.shutdown()
             thread.join()

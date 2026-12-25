@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -11,7 +12,7 @@ import (
 	"example.com/agentflow/internal/bundle"
 	"example.com/agentflow/internal/exitcode"
 	"example.com/agentflow/internal/policy"
-	"example.com/agentflow/internal/runner"
+	"example.com/agentflow/internal/sandbox"
 )
 
 // execCommand 自动构建Bundle并执行用户任务
@@ -134,44 +135,34 @@ func execCommand(args []string) int {
 		}
 	}
 
-	// 6. 创建临时Bundle
-	b, err := bundle.New(*bundleRoot)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "创建Bundle失败", err)
-		return exitcode.RuntimeError
+	// 6. 构建沙箱执行请求
+	req := sandbox.Request{
+		Workspace:  *workspace,
+		Rootfs:     rootfsPath,
+		Args:       command,
+		Cwd:        *cwd,
+		Env:        env,
+		Policy:     cfg,
+		Timeout:    *timeout,
+		BundleRoot: *bundleRoot,
+		KeepBundle: *keepBundle,
 	}
 
-	// 7. 根据用户配置决定是否保留Bundle
-	if *keepBundle {
-		fmt.Fprintln(os.Stderr, "Bundle目录:", b.Dir())
-	} else {
-		defer func() {
-			if err := b.Cleanup(); err != nil {
-				fmt.Fprintln(os.Stderr, "清理Bundle失败", err)
-			}
-		}()
+	// 7. 执行沙箱任务
+	execution, err := sandbox.Execute(
+		context.Background(),
+		req,
+	)
+
+	// 8. 输出Bundle管理信息
+	if execution.KeptBundle != "" {
+		fmt.Fprintln(os.Stderr, "Bundle目录:", execution.KeptBundle)
 	}
 
-	// 8. 构建BusyBox Rootfs
-	if err := b.PrepareRootfs(rootfsPath); err != nil {
-		fmt.Fprintln(os.Stderr, "准备Rootfs失败", err)
-		return exitcode.RuntimeError
+	if execution.CleanupError != nil {
+		fmt.Fprintln(os.Stderr, "清理Bundle失败", execution.CleanupError)
 	}
 
-	// 9. 自动生成OCI配置并应用Policy
-	// 构建容器进程参数
-	opts := bundle.ProcessOptions{
-		Args: command,
-		Cwd:  *cwd,
-		Env:  env,
-	}
-
-	// 自动生成OCI配置并应用Policy
-	if err := b.BuildConfig(*workspace, opts, cfg); err != nil {
-		fmt.Fprintln(os.Stderr, "生成OCI配置失败", err)
-		return exitcode.RuntimeError
-	}
-
-	// 10. 执行容器任务
-	return runner.Run(b.Dir(), *timeout)
+	// 9. 输出执行结果
+	return outputRunResult(execution.Result, err)
 }

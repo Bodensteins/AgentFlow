@@ -1,21 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
 unset PYTHONOPTIMIZE
+
 go build -o agentflow .
+go test ./...
 
-python3 test/cli_test.py
-python3 test/runtime_test.py
-
-for suite in \
-    test/resources_test.sh \
-    test/security_test.sh \
-    test/seccomp_test.sh \
-    test/paths_test.sh
-do
+for suite in test/*_test.py; do
     echo "=== $suite ==="
-    bash "$suite"
+    python3 -Bu "$suite"
 done
 
-echo "AgentFlow集成测试全部通过"
+echo "AgentFlow全部测试通过"

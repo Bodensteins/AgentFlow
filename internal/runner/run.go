@@ -2,48 +2,57 @@ package runner
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"time"
 
-	"example.com/agentflow/internal/exitcode"
 	"example.com/agentflow/internal/oci"
 	"golang.org/x/sys/unix"
 )
 
-// 从创建容器开始，到返回退出码结束
-func Run(bundle string, timeout time.Duration) int {
+// errRunTimeout 表示Runner自身的执行时限已耗尽
+var errRunTimeout = errors.New("runner timeout")
+
+// Run 从创建容器开始，到返回退出码结束
+func Run(
+	parentCtx context.Context,
+	bundle string,
+	timeout time.Duration,
+) (Result, error) {
 	// 0. 读取资源采样模式
 	samplingMode, err := oci.ReadSamplingMode(bundle)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "读取采样模式失败", err)
-		return exitcode.RuntimeError
+		return Result{}, fmt.Errorf("读取采样模式失败: %w", err)
 	}
 
 	// 1. 启用Subreaper
 	if err := enableSubreaper(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return exitcode.RuntimeError
+		return Result{}, err
 	}
 
 	// 2. 创建容器
 	container, err := NewContainer(bundle)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "初始化容器失败", err)
-		return exitcode.RuntimeError
+		return Result{}, fmt.Errorf("初始化容器失败: %w", err)
 	}
 
 	// 3. 创建信号和超时Context
 	// runc组装用户输入的命令
 	// 使用signal.NotifyContext接收中断信号，如Ctrl C
-	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt)
+	signalCtx, stopSignals := signal.NotifyContext(
+		parentCtx,
+		os.Interrupt,
+	)
 	// 退出时解除信号监听
 	defer stopSignals()
 	// 超时中断
-	ctx, cancel := context.WithTimeout(signalCtx, timeout)
+	ctx, cancel := context.WithTimeoutCause(
+		signalCtx,
+		timeout,
+		errRunTimeout,
+	)
 	defer cancel()
 
 	// 4. 创建输出缓冲区和管道
@@ -52,8 +61,7 @@ func Run(bundle string, timeout time.Duration) int {
 	stdoutPipe, err := newOutputPipe(&stdout)
 	if err != nil {
 		os.Remove(container.StateDir)
-		fmt.Fprintln(os.Stderr, "创建stdout管道失败", err)
-		return exitcode.RuntimeError
+		return Result{}, fmt.Errorf("创建stdout管道失败: %w", err)
 	}
 	// 标准错误管道
 	stderrPipe, err := newOutputPipe(&stderr)
@@ -62,8 +70,7 @@ func Run(bundle string, timeout time.Duration) int {
 		stdoutPipe.writer.Close()
 		stdoutPipe.wait()
 		os.Remove(container.StateDir)
-		fmt.Fprintln(os.Stderr, "创建stderr管道失败", err)
-		return exitcode.RuntimeError
+		return Result{}, fmt.Errorf("创建stderr管道失败: %w", err)
 	}
 
 	// 5. 执行容器生命周期
@@ -173,51 +180,53 @@ func Run(bundle string, timeout time.Duration) int {
 	}
 
 	// 9. 组装执行结果
-	result := map[string]any{
-		"status":             status,
-		"cli_exit_code":      code,
-		"workload_exit_code": nil,
-		"timed_out":          timedOut,
-		"cancelled":          cancelled,
-		"workload_started":   workloadStarted,
-		"stdout":             stdout.String(),
-		"stderr":             stderr.String(),
-		"stdout_truncated":   stdout.Truncated(),
-		"stderr_truncated":   stderr.Truncated(),
-		"resources":          stats,
-		"sampling_mode":      samplingMode,
+	result := Result{
+		Status:          status,
+		FailureReason:   failureReason,
+		CLIExitCode:     code,
+		WorkloadStarted: workloadStarted,
+
+		TimedOut:  timedOut,
+		Cancelled: cancelled,
+		LocalTimeout: timedOut && errors.Is(
+			context.Cause(ctx),
+			errRunTimeout,
+		),
+
+		Stdout:          stdout.String(),
+		Stderr:          stderr.String(),
+		StdoutTruncated: stdout.Truncated(),
+		StderrTruncated: stderr.Truncated(),
+
+		SamplingMode: samplingMode,
+		Resources:    stats,
 	}
 
 	// 容器进程退出码
 	if exit.Valid {
-		result["workload_exit_code"] = exit.ExitCode()
+		exitCode := exit.ExitCode()
+		result.WorkloadExitCode = &exitCode
 	}
 
-	// 失败原因
-	if failureReason != "" {
-		result["failure_reason"] = failureReason
-	}
+	//// 失败原因
+	//if failureReason != "" {
+	//	result.FailureReason = failureReason
+	//}
 
 	// 进程终止信号
 	if exit.Valid && exit.Status.Signaled() {
-		result["signal"] = unix.SignalName(
+		result.Signal = unix.SignalName(
 			exit.Status.Signal(),
 		)
 	}
 
 	if cleanupErr != nil {
-		result["cleanup_error"] = cleanupErr.Error()
+		result.CleanupError = cleanupErr.Error()
 	}
 
 	if cgErr != nil {
-		result["resource_error"] = cgErr.Error()
+		result.ResourceError = cgErr.Error()
 	}
 
-	// 10. 输出JSON
-	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-		fmt.Fprintln(os.Stderr, "输出JSON失败", err)
-		return exitcode.RuntimeError
-	}
-
-	return code
+	return result, nil
 }
